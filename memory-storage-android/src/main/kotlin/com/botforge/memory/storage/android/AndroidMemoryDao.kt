@@ -17,6 +17,10 @@ class AndroidMemoryDao(
     private val lock = Any()
     private var txDepth = 0
 
+    init {
+        db()
+    }
+
     private inner class Helper(context: Context, name: String) :
         SQLiteOpenHelper(context, name, null, SCHEMA_VERSION) {
 
@@ -26,6 +30,7 @@ class AndroidMemoryDao(
 
         override fun onCreate(db: SQLiteDatabase) {
             createAll(db)
+            migrationListener?.invoke(0, SCHEMA_VERSION)
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -41,6 +46,24 @@ class AndroidMemoryDao(
                     db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_dedup_live ON memories(dedup_key) WHERE dedup_key != '' AND status != 'DELETED'")
                 } catch (_: Exception) {
                     db.execSQL("CREATE INDEX IF NOT EXISTS idx_memories_dedup ON memories(dedup_key)")
+                }
+            }
+            db.execSQL("CREATE TABLE IF NOT EXISTS memory_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS memory_index (memory_id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL)")
+            var mode = existingFtsMode(db)
+            if (mode == 0) mode = setupFts(db)
+            db.execSQL("INSERT OR REPLACE INTO memory_meta(key, value) VALUES('fts_mode', '$mode')")
+            if (mode == FTS_PLAIN) {
+                db.execSQL("DELETE FROM memory_index")
+                db.rawQuery("SELECT memory_id, title, content FROM memories WHERE status != 'DELETED'", null).use { c ->
+                    while (c.moveToNext()) {
+                        val cv = ContentValues().apply {
+                            put("memory_id", c.getString(0))
+                            put("title", FtsTokenizer.segment(c.getString(1)))
+                            put("content", FtsTokenizer.segment(c.getString(2)))
+                        }
+                        db.insert("memory_index", null, cv)
+                    }
                 }
             }
             migrationListener?.invoke(oldVersion, newVersion)
@@ -252,13 +275,22 @@ class AndroidMemoryDao(
 
     private fun indexMemory(memory: MemoryRecord) {
         db().delete("memory_fts", "memory_id=?", arrayOf(memory.memoryId))
+        db().delete("memory_index", "memory_id=?", arrayOf(memory.memoryId))
         if (memory.status == MemoryStatus.DELETED) return
         val cv = ContentValues().apply {
             put("memory_id", memory.memoryId)
             put("title", FtsTokenizer.segment(memory.title))
             put("content", FtsTokenizer.segment(memory.content))
         }
-        db().insert("memory_fts", null, cv)
+        val mode = ftsMode()
+        if (mode == FTS_PLAIN) db().insert("memory_index", null, cv) else db().insert("memory_fts", null, cv)
+    }
+
+    private fun ftsMode(): Int {
+        db().rawQuery("SELECT value FROM memory_meta WHERE key='fts_mode'", null).use { c ->
+            if (c.moveToFirst()) return c.getString(0).toIntOrNull() ?: FTS_PLAIN
+        }
+        return FTS_PLAIN
     }
 
     override fun updateMemory(memory: MemoryRecord): Boolean = locked {
@@ -348,8 +380,9 @@ class AndroidMemoryDao(
         return locked {
             if (scopedIds.isEmpty()) return@locked emptyMap()
             val match = FtsTokenizer.buildMatchQuery(queryText) ?: return@locked emptyMap()
-            val out = HashMap<String, Double>()
-            try {
+            val mode = ftsMode()
+            if (mode == FTS_FTS5) {
+                val out = HashMap<String, Double>()
                 db().rawQuery(
                     "SELECT memory_id, bm25(memory_fts, 0.0, 2.0, 1.0) AS rank FROM memory_fts WHERE memory_fts MATCH ?",
                     arrayOf(match),
@@ -361,25 +394,39 @@ class AndroidMemoryDao(
                         out[id] = if (raw <= 0) 0.0 else raw / (raw + 1.0)
                     }
                 }
-            } catch (_: Exception) {
-                return@locked fallbackSearch(scopedIds, queryText)
+                return@locked out
             }
-            out
+            if (mode == FTS_FTS4) {
+                val out = HashMap<String, Double>()
+                db().rawQuery(
+                    "SELECT memory_id FROM memory_fts WHERE memory_fts MATCH ?", arrayOf(match)
+                ).use { c ->
+                    val ids = ArrayList<String>()
+                    while (c.moveToNext()) ids.add(c.getString(0))
+                    for (id in ids) if (id in scopedIds) out[id] = 0.5
+                }
+                return@locked out
+            }
+            return@locked plainSearch(scopedIds, queryText)
         }
     }
 
-    private fun fallbackSearch(scopedIds: Collection<String>, queryText: String): Map<String, Double> {
-        val terms = queryText.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+    private fun plainSearch(scopedIds: Collection<String>, queryText: String): Map<String, Double> {
+        val terms = queryText.trim().split(Regex("\\s+")).flatMap { term ->
+            FtsTokenizer.segment(term).lowercase().split(" ").filter { it.isNotBlank() }
+        }.filter { it.isNotBlank() }.distinct()
         if (terms.isEmpty()) return emptyMap()
         val out = HashMap<String, Double>()
+        val placeholders = scopedIds.joinToString(",") { "?" }
         db().rawQuery(
-            "SELECT memory_id, title, content FROM memory_fts WHERE memory_id IN (" + scopedIds.joinToString(",") { "?" } + ")",
-            scopedIds.map { it }.toTypedArray(),
+            "SELECT memory_id, title, content FROM memory_index WHERE memory_id IN ($placeholders)",
+            scopedIds.toTypedArray(),
         ).use { c ->
             while (c.moveToNext()) {
                 val hay = (c.getString(1) + " " + c.getString(2)).lowercase()
+                val tokens = hay.split(Regex("\\s+")).filter { it.isNotBlank() }.toSet()
                 var hits = 0
-                for (t in terms) if (hay.contains(t.lowercase())) hits++
+                for (t in terms) if (t in tokens || hay.contains(t)) hits++
                 if (hits > 0) out[c.getString(0)] = hits.toDouble() / terms.size
             }
         }
@@ -487,6 +534,48 @@ class AndroidMemoryDao(
 
     companion object {
         const val SCHEMA_VERSION = 2
+        const val FTS_FTS5 = 1
+        const val FTS_FTS4 = 2
+        const val FTS_PLAIN = 3
+
+        private fun existingFtsMode(db: SQLiteDatabase): Int {
+            try {
+                db.rawQuery("SELECT value FROM memory_meta WHERE key='fts_mode'", null).use { c ->
+                    if (c.moveToFirst()) return c.getString(0).toIntOrNull() ?: 0
+                }
+            } catch (_: Exception) {
+            }
+            return 0
+        }
+
+        private fun tableExists(db: SQLiteDatabase, name: String): Boolean =
+            db.rawQuery("SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name=?", arrayOf(name)).use { c -> c.moveToFirst() }
+
+        private fun setupFts(db: SQLiteDatabase): Int {
+            if (!tableExists(db, "memory_fts")) {
+                try {
+                    db.execSQL(
+                        """CREATE VIRTUAL TABLE memory_fts USING fts5(
+                            memory_id UNINDEXED, title, content, tokenize = 'unicode61 remove_diacritics 2'
+                        )"""
+                    )
+                    return FTS_FTS5
+                } catch (_: Exception) {
+                }
+                try {
+                    db.execSQL("CREATE VIRTUAL TABLE memory_fts USING fts4(memory_id, title, content, tokenize=unicode61)")
+                    return FTS_FTS4
+                } catch (_: Exception) {
+                }
+            } else {
+                val sql = db.rawQuery("SELECT sql FROM sqlite_master WHERE name='memory_fts'", null).use { c ->
+                    if (c.moveToFirst()) c.getString(0) ?: "" else ""
+                }
+                if (sql.contains("fts5", ignoreCase = true)) return FTS_FTS5
+                if (sql.contains("fts4", ignoreCase = true)) return FTS_FTS4
+            }
+            return FTS_PLAIN
+        }
 
         internal fun createAll(db: SQLiteDatabase) {
             db.execSQL(
@@ -543,18 +632,11 @@ class AndroidMemoryDao(
                 )"""
             )
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope, scope_id, status)")
-            try {
-                db.execSQL(
-                    """CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
-                        memory_id UNINDEXED,
-                        title,
-                        content,
-                        tokenize = 'unicode61 remove_diacritics 2'
-                    )"""
-                )
-            } catch (_: Exception) {
-                db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts4(memory_id, title, content)")
-            }
+            db.execSQL("CREATE TABLE IF NOT EXISTS memory_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS memory_index (memory_id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL)")
+            var mode = existingFtsMode(db)
+            if (mode == 0) mode = setupFts(db)
+            db.execSQL("INSERT OR REPLACE INTO memory_meta(key, value) VALUES('fts_mode', '$mode')")
             db.execSQL(
                 """CREATE TABLE IF NOT EXISTS session_summaries (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
