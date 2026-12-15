@@ -6,7 +6,6 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.exp
 import kotlin.math.ln
 
-/** 引擎默认配置（用于 compactContext(session) 这种只有会话参数的公开 API）。 */
 data class EngineConfig(
     val modelContextWindow: Int = 8192,
     val maxOutputTokens: Int = 1024,
@@ -36,16 +35,11 @@ fun formatMessageForPrompt(m: MessageRecord): String {
     return "$label(${m.type.name}): ${m.content}$tool"
 }
 
-/**
- * 长期记忆管理：所有写入/更新/删除/检索都经过作用域校验、敏感信息过滤、去重与冲突处理。
- * 提取器和模型永远不能直接操作存储。
- */
 class MemoryManager(
     private val dao: MemoryDao,
     private val tokenizer: TokenCounter = TokenizerRegistry.get(),
 ) {
 
-    /** 写入候选。返回落库（或合并到已有）的记录；被安全策略/作用域拒绝时返回 null。 */
     suspend fun ingest(
         session: SessionKey,
         candidate: MemoryCandidate,
@@ -54,21 +48,20 @@ class MemoryManager(
         now: Long = System.currentTimeMillis(),
     ): MemoryRecord? {
         val sessionId = session.stableId()
-        // 1) 作用域校验：GLOBAL 必须显式授权
+
         if (candidate.scope == MemoryScope.GLOBAL && !allowGlobalWrite) return null
-        // 2) 敏感凭据绝不进入长期记忆
+
         val title = candidate.title.trim()
         val content = candidate.content.trim()
         if (title.isEmpty() || content.isEmpty()) return null
         if (SecretGuard.containsSecret(title) || SecretGuard.containsSecret(content)) return null
-        // 3) 字段规范化
+
         val importance = candidate.importance.coerceIn(0.0, 1.0)
         val baseConfidence = candidate.sourceType.baseConfidence
         val confidence = (candidate.confidence ?: baseConfidence).coerceIn(0.0, 1.0)
         val scopeId = if (candidate.scope == MemoryScope.GLOBAL) GLOBAL_SCOPE_ID else sessionId
         val sourceIds = candidate.sourceMessageIds.distinct()
 
-        // 4) 只在该候选作用域内查找同名记忆（跨会话/跨作用域不参与去重与冲突）
         val inScope = dao.memoriesInScope(sessionId, includeGlobal = true)
             .filter { it.scope == candidate.scope && it.scopeId == scopeId }
         val key = normalizeKey(title)
@@ -78,7 +71,6 @@ class MemoryManager(
                 it.status in setOf(MemoryStatus.ACTIVE, MemoryStatus.PENDING_CONFIRM, MemoryStatus.CONFLICT)
         }
 
-        // 5a) 去重（优先于冲突）：同作用域 + 分类 + 标题 + 内容完全相同 → 合并来源与可信度，状态不变，不新增记录
         val exact = live.firstOrNull { normalizeKey(it.content) == normContent }
         if (exact != null) {
             val merged = exact.copy(
@@ -94,7 +86,7 @@ class MemoryManager(
         val existing = live.firstOrNull()
 
         if (existing == null) {
-            // 低可信度的模型推断默认进入待确认，不能直接生效
+
             val status = if (candidate.sourceType == SourceType.MODEL_INFERRED &&
                 confidence < MODEL_INFERRED_CONFIRM_THRESHOLD && !candidate.explicitCorrection
             ) MemoryStatus.PENDING_CONFIRM else MemoryStatus.ACTIVE
@@ -109,11 +101,10 @@ class MemoryManager(
             return record
         }
 
-        // 6) 冲突：同名不同内容。用户明确纠正优先，否则交给冲突解析器
         val decision = if (candidate.explicitCorrection) ConflictDecision.SUPERSEDE else try {
             resolver?.resolve(existing, candidate) ?: ConflictDecision.AMBIGUOUS
         } catch (_: Throwable) {
-            // 模型不可用或异常：保守处理，保留旧记忆，新候选待确认
+
             ConflictDecision.AMBIGUOUS
         }
 
@@ -142,7 +133,7 @@ class MemoryManager(
                 record
             }
             ConflictDecision.CONFIRM, ConflictDecision.AMBIGUOUS -> {
-                // 保留旧记忆（ACTIVE），新候选 PENDING_CONFIRM 并标记同一冲突组，等待用户确认
+
                 val group = existing.conflictGroup ?: "conflict:${existing.memoryId}"
                 if (existing.conflictGroup == null) {
                     dao.updateMemory(existing.copy(conflictGroup = group, updatedAt = now))
@@ -162,7 +153,6 @@ class MemoryManager(
 
     private fun normalizeKey(s: String): String = s.trim().lowercase().replace(Regex("\\s+"), " ")
 
-    /** 更新记忆：只能更新已存在的记忆；作用域保持不变，禁止跨作用域改写。 */
     fun update(record: MemoryRecord, now: Long = System.currentTimeMillis()): MemoryRecord {
         val existing = dao.getMemory(record.memoryId) ?: throw IllegalArgumentException("memory not found: ${record.memoryId}")
         require(!SecretGuard.containsSecret(record.title) && !SecretGuard.containsSecret(record.content)) {
@@ -178,7 +168,6 @@ class MemoryManager(
         return updated
     }
 
-    /** 删除记忆：标记 DELETED、同步移除检索索引，并使其不再被检索/注入。 */
     fun delete(memoryId: String, now: Long = System.currentTimeMillis()): Boolean {
         val existing = dao.getMemory(memoryId) ?: return false
         if (existing.status == MemoryStatus.DELETED) return true
@@ -191,10 +180,6 @@ class MemoryManager(
     fun list(session: SessionKey, includeGlobal: Boolean = false): List<MemoryRecord> =
         dao.memoriesInScope(session.stableId(), includeGlobal)
 
-    /**
-     * 检索：先做 Session 作用域过滤（只取本会话 + 显式授权时的 GLOBAL），再做条件过滤，
-     * 然后在小范围内做 FTS5 全文相关性检索，最后按 S = 0.35R + 0.25I + 0.20T + 0.20C 排序。
-     */
     fun retrieve(query: MemoryQuery): List<ScoredMemory> {
         val sessionId = query.session.stableId()
         val scoped = dao.memoriesInScope(sessionId, query.includeGlobal)
@@ -206,7 +191,7 @@ class MemoryManager(
 
         val relevance = if (query.text.isBlank()) emptyMap()
         else dao.ftsSearch(scoped.map { it.memoryId }, query.text)
-        // 有关键词时只返回真正命中 FTS 的记忆；无障碍降级由调用方自行处理
+
         val candidates = if (query.text.isBlank()) scoped else scoped.filter { (relevance[it.memoryId] ?: 0.0) > 0.0 }
         if (candidates.isEmpty()) return emptyList()
 
@@ -231,7 +216,6 @@ class MemoryManager(
     private fun fmt(d: Double): String = "%.2f".format(d)
 }
 
-/** 会话摘要渲染 + 任务上下文渲染。 */
 object PromptRender {
     fun renderTaskContext(ctx: TaskContextRecord?): String {
         if (ctx == null) return ""
@@ -247,13 +231,6 @@ object PromptRender {
     }
 }
 
-/**
- * 压缩引擎。
- * - 每会话独立互斥，同会话并发压缩串行、重复请求去重（后到的看到已覆盖水位直接 SKIPPED）。
- * - 安全提交：读快照 → 生成 → 校验 JSON 结构 → 校验覆盖范围 → 事务内写新版本并激活 → 返回成功。
- * - 任一步失败：不写库，旧摘要保持有效，可重试。
- * - 压缩只推进摘要覆盖水位，不删除原始消息。
- */
 class CompactionEngine(
     private val dao: MemoryDao,
     private val generator: SummaryGenerator,
@@ -313,7 +290,7 @@ class CompactionEngine(
             val parsed = StructuredSummaryJson.parseAndValidate(raw)
                 ?: return@withLock fail(session, active, oldCovered, beforeTokens, "invalid structured summary JSON")
             if (parsed.isEmpty()) return@withLock fail(session, active, oldCovered, beforeTokens, "summary content is empty")
-            // 覆盖范围校验：必须严格向前推进且不超过当前最后一条消息
+
             val recheckLast = dao.lastMessageId(sessionId)
             if (untilId <= oldCovered || untilId > recheckLast) {
                 return@withLock fail(session, active, oldCovered, beforeTokens, "invalid coverage range")
@@ -345,9 +322,6 @@ class CompactionEngine(
         CompactionResult(CompactionStatus.FAILED, session, active?.version, null, oldCovered, before, before, reason)
 }
 
-/**
- * 上下文管理器：计算 Token 预算、判断 60% 阈值、触发压缩，并在预算内重建上下文。
- */
 class ContextManager(
     private val dao: MemoryDao,
     private val memoryManager: MemoryManager,
@@ -371,7 +345,7 @@ class ContextManager(
                 includeGlobal = request.includeGlobalMemory, limit = limit,
             )
         ).map { it.record }.filter { it.status == MemoryStatus.ACTIVE }
-        // 关键词无命中时，退化为按重要性/新鲜度召回仍在作用域内的活跃记忆
+
         val memories = if (keywordHits.isNotEmpty()) keywordHits.take(limit) else memoryManager.retrieve(
             MemoryQuery(session = request.session, text = "", includeGlobal = request.includeGlobalMemory, limit = limit)
         ).map { it.record }.filter { it.status == MemoryStatus.ACTIVE }.take(limit)
@@ -407,7 +381,7 @@ class ContextManager(
                 estimatedRequestTokens = systemTokens + toolTokens + memoryTokens + taskTokens + currentTokens + historyTokens
                 usage = estimatedRequestTokens.toDouble() / usableBudget
             }
-            // 失败：保留旧摘要与旧上下文，仅按预算裁剪近期原文
+
         }
 
         val blocks = ArrayList<ContextBlock>()
@@ -422,7 +396,7 @@ class ContextManager(
             )
             remaining -= activeSummary.tokenEstimate
         }
-        // 近期原文：从最新往前装，超出预算的旧消息被丢弃（摘要已覆盖的仍保留在摘要中）
+
         val chosen = ArrayList<MessageRecord>()
         var used = 0
         for (m in recent.asReversed()) {
