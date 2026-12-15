@@ -89,13 +89,10 @@ jobs:
               blobs.append({'path': 'gradle-test.log', 'mode': '100644', 'type': 'blob',
                             'sha': req('POST', base + '/git/blobs', {'content': base64.b64encode(log).decode(), 'encoding': 'base64'})['sha']})
               tail = log.decode('utf-8', 'replace')[-8000:]
-              report.append('
-==== LOG TAIL ====
-' + tail)
+              report.append('==== LOG TAIL ===='); report.append(tail)
           else:
               report.append('NO_GRADLE_LOG')
-          report_text = '
-'.join(report)
+          report_text = chr(10).join(report)
           blobs.append({'path': 'report.txt', 'mode': '100644', 'type': 'blob',
                         'sha': req('POST', base + '/git/blobs', {'content': base64.b64encode(report_text.encode()).decode(), 'encoding': 'base64'})['sha']})
           tree = req('POST', base + '/git/trees', {'tree': blobs})['sha']
