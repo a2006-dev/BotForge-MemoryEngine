@@ -64,21 +64,29 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python3 - <<'PY'
-          import base64, json, os, urllib.request, glob
-          token = os.environ['GH_TOKEN']
-          repo = os.environ['GITHUB_REPOSITORY']
+          import base64, json, os, urllib.request, urllib.error
+          token = os.environ.get('GH_TOKEN', '')
+          repo = os.environ.get('GITHUB_REPOSITORY', '')
           base = 'https://api.github.com/repos/' + repo
           def req(method, url, data=None):
               r = urllib.request.Request(url, data=json.dumps(data).encode() if data is not None else None, method=method,
                                          headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json'})
               return json.load(urllib.request.urlopen(r, timeout=40))
           blobs = []
-          for f in glob.glob('memory-storage-android/build/test-results/testDebugUnitTest/*.xml'):
-              content = base64.b64encode(open(f, 'rb').read()).decode()
-              blobs.append({'path': os.path.basename(f), 'mode': '100644', 'type': 'blob',
-                            'sha': req('POST', base + '/git/blobs', {'content': content, 'encoding': 'base64'})['sha']})
+          listing = []
+          for root, dirs, files in os.walk('memory-storage-android/build/test-results'):
+              for f in files:
+                  fp = os.path.join(root, f)
+                  listing.append(fp)
+                  if f.endswith('.xml'):
+                      content = base64.b64encode(open(fp, 'rb').read()).decode()
+                      blobs.append({'path': f, 'mode': '100644', 'type': 'blob',
+                                    'sha': req('POST', base + '/git/blobs', {'content': content, 'encoding': 'base64'})['sha']})
           if not blobs:
-              print('no xml files'); raise SystemExit(0)
+              listing.append('NO_XML_FOUND')
+          listing_text = '\n'.join(listing) or 'EMPTY'
+          blobs.append({'path': 'listing.txt', 'mode': '100644', 'type': 'blob',
+                        'sha': req('POST', base + '/git/blobs', {'content': base64.b64encode(listing_text.encode()).decode(), 'encoding': 'base64'})['sha']})
           tree = req('POST', base + '/git/trees', {'tree': blobs})['sha']
           commit = req('POST', base + '/git/commits', {'message': 'android test results', 'tree': tree})['sha']
           try:
