@@ -58,18 +58,3 @@ jobs:
           name: android-test-report
           path: memory-storage-android/build/reports/tests/testDebugUnitTest
           retention-days: 14
-      - name: Publish test results to ci-report branch
-        if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          mkdir -p /tmp/ci-report/android /tmp/ci-report/jvm
-          cp -r memory-storage-android/build/test-results/testDebugUnitTest/* /tmp/ci-report/android/ 2>/dev/null || true
-          cp -r memory-storage-jvm/build/test-results/test/* /tmp/ci-report/jvm/ 2>/dev/null || true
-          cd /tmp/ci-report
-          git init -q -b ci-report
-          git config user.email ci@botforge.local
-          git config user.name ci-bot
-          git add -A
-          git commit -q -m "test results" || true
-          git push -q -f https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git ci-report
