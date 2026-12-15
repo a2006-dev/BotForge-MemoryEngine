@@ -75,25 +75,31 @@ jobs:
                                          headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json'})
               return json.load(urllib.request.urlopen(r, timeout=40))
           blobs = []
-          listing = []
+          report = []
           for root, dirs, files in os.walk('memory-storage-android/build'):
               for f in files:
                   fp = os.path.join(root, f)
-                  listing.append(fp)
-                  if f.endswith('.xml'):
+                  report.append('FILE ' + fp)
+                  if f.endswith('.xml') and 'test-results' in root:
                       content = base64.b64encode(open(fp, 'rb').read()).decode()
                       blobs.append({'path': f, 'mode': '100644', 'type': 'blob',
                                     'sha': req('POST', base + '/git/blobs', {'content': content, 'encoding': 'base64'})['sha']})
-          if not blobs:
-              listing.append('NO_XML_FOUND')
-          listing_text = '\n'.join(listing) or 'EMPTY'
           if os.path.exists('/tmp/gradle-test.log'):
+              log = open('/tmp/gradle-test.log', 'rb').read()
               blobs.append({'path': 'gradle-test.log', 'mode': '100644', 'type': 'blob',
-                            'sha': req('POST', base + '/git/blobs', {'content': base64.b64encode(open('/tmp/gradle-test.log','rb').read()).decode(), 'encoding': 'base64'})['sha']})
-          blobs.append({'path': 'listing.txt', 'mode': '100644', 'type': 'blob',
-                        'sha': req('POST', base + '/git/blobs', {'content': base64.b64encode(listing_text.encode()).decode(), 'encoding': 'base64'})['sha']})
+                            'sha': req('POST', base + '/git/blobs', {'content': base64.b64encode(log).decode(), 'encoding': 'base64'})['sha']})
+              tail = log.decode('utf-8', 'replace')[-8000:]
+              report.append('
+==== LOG TAIL ====
+' + tail)
+          else:
+              report.append('NO_GRADLE_LOG')
+          report_text = '
+'.join(report)
+          blobs.append({'path': 'report.txt', 'mode': '100644', 'type': 'blob',
+                        'sha': req('POST', base + '/git/blobs', {'content': base64.b64encode(report_text.encode()).decode(), 'encoding': 'base64'})['sha']})
           tree = req('POST', base + '/git/trees', {'tree': blobs})['sha']
-          commit = req('POST', base + '/git/commits', {'message': 'android test results', 'tree': tree})['sha']
+          commit = req('POST', base + '/git/commits', {'message': 'android test report', 'tree': tree})['sha']
           try:
               req('POST', base + '/git/refs', {'sha': commit, 'ref': 'refs/heads/ci-report'})
           except urllib.error.HTTPError:
