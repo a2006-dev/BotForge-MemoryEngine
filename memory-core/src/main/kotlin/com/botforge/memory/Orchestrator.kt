@@ -57,17 +57,22 @@ class PromptMemoryExtractor(
     }
 
     private fun parseCandidates(text: String, input: ExtractionInput): List<MemoryCandidate> {
-        val jsonText = JsonArrayExtractor.extractArray(text) ?: return emptyList()
-        val parsed = try { Json.parse(jsonText) } catch (_: Exception) { return emptyList() }
-        val arr = parsed as? List<*> ?: return emptyList()
+        val jsonText = JsonArrayExtractor.extractArray(text)
+            ?: throw ExtractionOutputException("model output has no JSON array")
+        val parsed = try { Json.parse(jsonText) } catch (_: Exception) { throw ExtractionOutputException("model output is not valid JSON") }
+        val arr = parsed as? List<*> ?: throw ExtractionOutputException("model output JSON is not an array")
         val knownMessageIds = input.messages.map { it.messageId }.toSet()
+        if (arr.isEmpty()) return emptyList()
         val out = ArrayList<MemoryCandidate>()
+        var invalidItems = 0
         for (item in arr) {
-            val map = item as? Map<*, *> ?: continue
-            val category = (map["category"] as? String)?.let { runCatching { MemoryCategory.valueOf(it) }.getOrNull() } ?: continue
+            val map = item as? Map<*, *>
+            if (map == null) { invalidItems++; continue }
+            val category = (map["category"] as? String)?.let { runCatching { MemoryCategory.valueOf(it) }.getOrNull() }
+            if (category == null) { invalidItems++; continue }
             val title = (map["title"] as? String)?.trim().orEmpty()
             val content = (map["content"] as? String)?.trim().orEmpty()
-            if (title.isEmpty() || content.isEmpty()) continue
+            if (title.isEmpty() || content.isEmpty()) { invalidItems++; continue }
             val sourceType = (map["sourceType"] as? String)?.let { runCatching { SourceType.valueOf(it) }.getOrNull() } ?: SourceType.MODEL_INFERRED
             val scope = (map["scope"] as? String)?.let { runCatching { MemoryScope.valueOf(it) }.getOrNull() } ?: MemoryScope.SESSION
             val listed = (map["sourceMessageIds"] as? List<*>)?.filterIsInstance<String>()?.filter { it in knownMessageIds } ?: emptyList()
@@ -75,6 +80,9 @@ class PromptMemoryExtractor(
             val importance = (map["importance"] as? Number)?.toDouble()?.coerceIn(0.0, 1.0) ?: 0.5
             if (SecretGuard.containsSecret(title) || SecretGuard.containsSecret(content)) continue
             out += MemoryCandidate(category, title, content, importance, sourceType, sourceIds, scope)
+        }
+        if (out.isEmpty() && invalidItems > 0) {
+            throw ExtractionOutputException("all $invalidItems candidate(s) are invalid")
         }
         return out
     }
@@ -116,7 +124,7 @@ class MemoryOrchestrator(
     private val rawDao: MemoryDao = dao
     private val sdao = SuspendMemoryDao(dao, ioDispatcher)
     private val ioDispatcherRef = ioDispatcher
-    private val tokenizer: TokenCounter = TokenizerRegistry.forModel(config.modelId, config.tokenizer)
+    private val tokenizer: TokenCounter = TokenizerRegistry.counterFor(config.modelId, config.tokenizer)
     private val memoryManager = MemoryManager(dao, tokenizer)
     private val compactionEngine = if (summaryGenerator != null) CompactionEngine(sdao, summaryGenerator, tokenizer) else null
     private val contextManager = ContextManager(sdao, memoryManager, compactionEngine, clock)
@@ -235,6 +243,7 @@ class MemoryOrchestrator(
                 targetHistoryTokens = targetTokens,
                 modelId = config.modelId,
                 now = clock(),
+                tokenizer = TokenizerRegistry.counterFor(config.modelId, config.tokenizer),
             ),
         )
     }

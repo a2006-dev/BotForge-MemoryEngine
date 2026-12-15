@@ -65,8 +65,9 @@ object TokenizerRegistry {
     fun known(name: String): Boolean = synchronized(locks) { name in counters }
 
     fun counterFor(modelId: String, requestedName: String? = null): TokenCounter {
-        if (!requestedName.isNullOrBlank() && known(requestedName)) return get(requestedName)
-        return forModel(modelId, requestedName ?: DEFAULT)
+        val explicit = requestedName?.takeIf { it.isNotBlank() } ?: return forModel(modelId, DEFAULT)
+        if (known(explicit)) return get(explicit)
+        return forModel(modelId, explicit)
     }
 }
 
@@ -108,6 +109,8 @@ interface SummaryGenerator {
 interface MemoryExtractor {
     suspend fun extract(input: ExtractionInput): List<MemoryCandidate>
 }
+
+class ExtractionOutputException(message: String) : RuntimeException(message)
 
 enum class ConflictDecision { NO_CONFLICT, CONFIRM, SUPERSEDE, AMBIGUOUS }
 

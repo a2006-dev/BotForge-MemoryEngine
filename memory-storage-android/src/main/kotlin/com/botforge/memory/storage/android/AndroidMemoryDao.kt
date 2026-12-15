@@ -476,7 +476,28 @@ class AndroidMemoryDao(
     }
 
     override fun insertSummary(summary: SessionSummaryRecord): SessionSummaryRecord = locked {
+        inTransaction { insertSummaryRow(summary) }
+    }
+
+    override fun insertSummary(
+        summary: SessionSummaryRecord,
+        expectedActiveVersion: Int?,
+        expectedCoveredUntil: Long?,
+    ): SessionSummaryRecord? = locked {
         inTransaction {
+            if (expectedActiveVersion != null || expectedCoveredUntil != null) {
+                val activeRow = db().rawQuery(
+                    "SELECT version, covered_until_message_id FROM session_summaries WHERE session_id=? AND is_active=1 ORDER BY version DESC LIMIT 1",
+                    arrayOf(summary.sessionId),
+                ).use { c -> if (c.moveToFirst()) c.getInt(0) to c.getLong(1) else null }
+                if (activeRow?.first != expectedActiveVersion) return@inTransaction null
+                if ((activeRow?.second ?: 0L) != (expectedCoveredUntil ?: 0L)) return@inTransaction null
+            }
+            insertSummaryRow(summary)
+        }
+    }
+
+    private fun insertSummaryRow(summary: SessionSummaryRecord): SessionSummaryRecord {
             val nextVersion = db().rawQuery(
                 "SELECT COALESCE(MAX(version), 0) FROM session_summaries WHERE session_id=?", arrayOf(summary.sessionId)
             ).use { c -> if (c.moveToFirst()) c.getInt(0) + 1 else 1 }
@@ -495,8 +516,7 @@ class AndroidMemoryDao(
                 put("created_at", summary.createdAt)
             }
             val rowId = db().insertOrThrow("session_summaries", null, cv)
-            summary.copy(id = rowId, version = nextVersion, isActive = true)
-        }
+        return summary.copy(id = rowId, version = nextVersion, isActive = true)
     }
 
     override fun activeSummary(sessionId: String): SessionSummaryRecord? = locked {

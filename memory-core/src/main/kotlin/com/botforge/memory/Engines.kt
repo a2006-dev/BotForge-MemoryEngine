@@ -15,7 +15,7 @@ data class EngineConfig(
     val compactThreshold: Double = 0.60,
     val targetUsageAfterCompact: Double = 0.38,
     val keepRecentMessages: Int = 8,
-    val tokenizer: String = TokenizerRegistry.DEFAULT,
+    val tokenizer: String? = null,
     val modelId: String = "default",
 )
 
@@ -208,6 +208,7 @@ class MemoryManager(
     fun retrieve(query: MemoryQuery): List<ScoredMemory> {
         val sessionId = query.session.stableId()
         val scoped = dao.memoriesInScope(sessionId, query.includeGlobal)
+            .filter { it.status in query.statuses }
             .filter { query.categories.isEmpty() || it.category in query.categories }
             .filter { query.fromTime == null || it.updatedAt >= query.fromTime }
             .filter { query.toTime == null || it.updatedAt <= query.toTime }
@@ -317,6 +318,7 @@ data class CompactionParams(
     val targetHistoryTokens: Int,
     val modelId: String,
     val now: Long = System.currentTimeMillis(),
+    val tokenizer: TokenCounter? = null,
 )
 
 class CompactionEngine(
@@ -340,6 +342,7 @@ class CompactionEngine(
     }
 
     private suspend fun compactLocked(session: SessionKey, sessionId: String, params: CompactionParams): CompactionResult {
+        val tokenizer = params.tokenizer ?: this.tokenizer
         val now = params.now
         var active = dao.run { it.activeSummary(sessionId) }
         val initialCovered = active?.coveredUntilMessageId ?: 0L
@@ -412,6 +415,7 @@ class CompactionEngine(
                     "compaction target not met: summary $tokenEstimate + kept $keptTokens > target $target",
                 )
             }
+            val expectedVersion = active?.version
             val saved = try {
                 dao.run { tx ->
                     val recheckLast = tx.lastMessageId(sessionId)
@@ -423,13 +427,21 @@ class CompactionEngine(
                             id = 0, sessionId = sessionId, version = 0, coveredFromMessageId = covered + 1,
                             coveredUntilMessageId = untilId, summary = finalSummary, renderedText = rendered,
                             tokenEstimate = tokenEstimate, isActive = true, generatorModel = params.modelId, createdAt = now,
-                        )
+                        ),
+                        expectedVersion,
+                        covered,
                     )
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 return fail(session, active, covered, beforeTokens, "storage error: ${e.javaClass.simpleName}")
+            }
+            if (saved == null) {
+                return fail(
+                    session, active, covered, beforeTokens,
+                    "concurrent summary update: expected version $expectedVersion coveredUntil $covered",
+                )
             }
             val afterTokens = tokenEstimate + keptTokens
             lastResult = CompactionResult(
@@ -566,6 +578,7 @@ class ContextManager(
                     targetHistoryTokens = targetHistory,
                     modelId = request.modelId,
                     now = clock(),
+                    tokenizer = tokenizer,
                 ),
             )
             if (result.succeeded) {

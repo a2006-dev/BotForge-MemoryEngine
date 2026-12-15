@@ -163,7 +163,7 @@ data class ContextRequest(
     val compactThreshold: Double = 0.60,
     val targetUsageAfterCompact: Double = 0.38,
     val keepRecentMessages: Int = 8,
-    val tokenizer: String = TokenizerRegistry.DEFAULT,
+    val tokenizer: String? = null,
     val autoCompact: Boolean = true,
     val includeGlobalMemory: Boolean = false,
     val longTermMemoryLimit: Int = 6,
@@ -273,6 +273,7 @@ data class MemoryQuery(
     val limit: Int = 10,
     val recencyHalfLifeDays: Double = 30.0,
     val now: Long = System.currentTimeMillis(),
+    val statuses: Set<MemoryStatus> = setOf(MemoryStatus.ACTIVE),
 )
 
 data class ScoredMemory(val record: MemoryRecord, val relevance: Double, val importance: Double, val recency: Double, val confidence: Double, val score: Double)

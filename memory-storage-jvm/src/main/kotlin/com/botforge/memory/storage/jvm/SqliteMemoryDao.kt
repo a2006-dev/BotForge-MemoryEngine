@@ -526,7 +526,30 @@ class SqliteMemoryDao(dbPath: String = ":memory:", val migrationListener: ((from
     }
 
     override fun insertSummary(summary: SessionSummaryRecord): SessionSummaryRecord = locked {
+        inTransaction { insertSummaryRow(summary) }
+    }
+
+    override fun insertSummary(
+        summary: SessionSummaryRecord,
+        expectedActiveVersion: Int?,
+        expectedCoveredUntil: Long?,
+    ): SessionSummaryRecord? = locked {
         inTransaction {
+            if (expectedActiveVersion != null || expectedCoveredUntil != null) {
+                val activeRow = connection.prepareStatement(
+                    "SELECT version, covered_until_message_id FROM session_summaries WHERE session_id=? AND is_active=1 ORDER BY version DESC LIMIT 1"
+                ).use { ps ->
+                    ps.setString(1, summary.sessionId)
+                    ps.executeQuery().use { rs -> if (rs.next()) rs.getInt(1) to rs.getLong(2) else null }
+                }
+                if (activeRow?.first != expectedActiveVersion) return@inTransaction null
+                if ((activeRow?.second ?: 0L) != (expectedCoveredUntil ?: 0L)) return@inTransaction null
+            }
+            insertSummaryRow(summary)
+        }
+    }
+
+    private fun insertSummaryRow(summary: SessionSummaryRecord): SessionSummaryRecord {
             val nextVersion = connection.prepareStatement(
                 "SELECT COALESCE(MAX(version), 0) FROM session_summaries WHERE session_id=?"
             ).use { ps -> ps.setString(1, summary.sessionId); ps.executeQuery().use { rs -> rs.next(); rs.getInt(1) + 1 } }
@@ -546,8 +569,7 @@ class SqliteMemoryDao(dbPath: String = ":memory:", val migrationListener: ((from
                 ps.executeUpdate()
             }
             val id = connection.createStatement().use { st -> st.executeQuery("SELECT last_insert_rowid()").use { rs -> rs.next(); rs.getLong(1) } }
-            summary.copy(id = id, version = nextVersion, isActive = true)
-        }
+        return summary.copy(id = id, version = nextVersion, isActive = true)
     }
 
     override fun activeSummary(sessionId: String): SessionSummaryRecord? = locked {

@@ -22,6 +22,13 @@ interface MemoryDao {
     fun countMemories(): Int
 
     fun insertSummary(summary: SessionSummaryRecord): SessionSummaryRecord
+
+    fun insertSummary(
+        summary: SessionSummaryRecord,
+        expectedActiveVersion: Int?,
+        expectedCoveredUntil: Long?,
+    ): SessionSummaryRecord? = insertSummary(summary)
+
     fun activeSummary(sessionId: String): SessionSummaryRecord?
     fun summaryHistory(sessionId: String): List<SessionSummaryRecord>
 

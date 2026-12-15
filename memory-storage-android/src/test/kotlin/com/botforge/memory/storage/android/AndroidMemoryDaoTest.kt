@@ -153,6 +153,29 @@ class AndroidMemoryDaoTest {
     }
 
     @Test
+    fun staleSummaryInsertIsRejectedWithoutOverwriting() {
+        val s = session("stale")
+        dao.ensureSession(s, 1L)
+        val summary = StructuredSummary(conversationSummary = "第一版")
+        val first = dao.insertSummary(
+            SessionSummaryRecord(0, s.stableId(), 0, 1, 5, summary, StructuredSummaryJson.render(summary), 12, true, "mock", 1L)
+        )
+        val stale = SessionSummaryRecord(0, s.stableId(), 0, 1, 99, StructuredSummary("旧摘要"), "旧", 1, true, "mock", 1L)
+        assertNull(dao.insertSummary(stale, 0, 5))
+        assertNull(dao.insertSummary(stale, 1, 6))
+        assertEquals("版本或覆盖水位不匹配时不得写入", 1, dao.summaryHistory(s.stableId()).size)
+        assertEquals(first.version, dao.activeSummary(s.stableId())?.version)
+        val ok = dao.insertSummary(
+            SessionSummaryRecord(0, s.stableId(), 0, 6, 9, StructuredSummary("第二版"), "第二版", 3, true, "mock", 2L),
+            first.version,
+            5,
+        )
+        assertNotNull(ok)
+        assertEquals(2, ok!!.version)
+        assertEquals("第二版", dao.activeSummary(s.stableId())?.summary?.conversationSummary)
+    }
+
+    @Test
     fun schemaMigrationFromVersion1() {
         val dbName = "legacy_memory.db"
         context.deleteDatabase(dbName)
