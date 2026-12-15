@@ -61,8 +61,17 @@ jobs:
       - name: Publish test results
         if: always()
         run: |
+          set -x
+          ls -la memory-storage-android/build/test-results/ || true
+          rm -rf /tmp/report && mkdir -p /tmp/report/android
           if [ -d memory-storage-android/build/test-results/testDebugUnitTest ]; then
-            rm -rf /tmp/report && mkdir -p /tmp/report/android && cp -r memory-storage-android/build/test-results/testDebugUnitTest/. /tmp/report/android/
-            cd /tmp/report && git init -q && git add . && git -c user.email=ci@botforge -c user.name=ci commit -qm report
-            git push -f https://x-access-token:${{ github.token }}@github.com/a2006-dev/BotForge-MemoryEngine.git HEAD:refs/heads/ci-report
+            cp -r memory-storage-android/build/test-results/testDebugUnitTest/. /tmp/report/android/
+          elif [ -d memory-storage-android/build/test-results/testDebug ]; then
+            cp -r memory-storage-android/build/test-results/testDebug/. /tmp/report/android/
           fi
+          cd /tmp/report
+          git init -q
+          git add .
+          git -c user.email=ci@botforge -c user.name=ci commit -qm report || true
+          git push -f https://x-access-token:${{ github.token }}@github.com/a2006-dev/BotForge-MemoryEngine.git HEAD:refs/heads/ci-report
+          echo PUSHED
