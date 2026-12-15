@@ -274,16 +274,41 @@ class AndroidMemoryDao(
     }
 
     private fun indexMemory(memory: MemoryRecord) {
-        db().delete("memory_fts", "memory_id=?", arrayOf(memory.memoryId))
-        db().delete("memory_index", "memory_id=?", arrayOf(memory.memoryId))
-        if (memory.status == MemoryStatus.DELETED) return
-        val cv = ContentValues().apply {
-            put("memory_id", memory.memoryId)
-            put("title", FtsTokenizer.segment(memory.title))
-            put("content", FtsTokenizer.segment(memory.content))
-        }
         val mode = ftsMode()
-        if (mode == FTS_PLAIN) db().insert("memory_index", null, cv) else db().insert("memory_fts", null, cv)
+        if (mode == FTS_PLAIN) {
+            db().delete("memory_index", "memory_id=?", arrayOf(memory.memoryId))
+            if (memory.status == MemoryStatus.DELETED) return
+            val cv = ContentValues().apply {
+                put("memory_id", memory.memoryId)
+                put("title", FtsTokenizer.segment(memory.title))
+                put("content", FtsTokenizer.segment(memory.content))
+            }
+            db().insert("memory_index", null, cv)
+            return
+        }
+        try {
+            db().delete("memory_fts", "memory_id=?", arrayOf(memory.memoryId))
+            if (memory.status == MemoryStatus.DELETED) return
+            val cv = ContentValues().apply {
+                put("memory_id", memory.memoryId)
+                put("title", FtsTokenizer.segment(memory.title))
+                put("content", FtsTokenizer.segment(memory.content))
+            }
+            db().insert("memory_fts", null, cv)
+        } catch (_: Exception) {
+            setPlainFallback()
+            val cv = ContentValues().apply {
+                put("memory_id", memory.memoryId)
+                put("title", FtsTokenizer.segment(memory.title))
+                put("content", FtsTokenizer.segment(memory.content))
+            }
+            db().insertWithOnConflict("memory_index", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+    }
+
+    private fun setPlainFallback() {
+        db().execSQL("CREATE TABLE IF NOT EXISTS memory_index (memory_id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL)")
+        db().execSQL("INSERT OR REPLACE INTO memory_meta(key, value) VALUES('fts_mode', '$FTS_PLAIN')")
     }
 
     private fun ftsMode(): Int {
@@ -567,6 +592,7 @@ class AndroidMemoryDao(
                     return FTS_FTS4
                 } catch (_: Exception) {
                 }
+                try { db.execSQL("DROP TABLE IF EXISTS memory_fts") } catch (_: Exception) {}
             } else {
                 val sql = db.rawQuery("SELECT sql FROM sqlite_master WHERE name='memory_fts'", null).use { c ->
                     if (c.moveToFirst()) c.getString(0) ?: "" else ""

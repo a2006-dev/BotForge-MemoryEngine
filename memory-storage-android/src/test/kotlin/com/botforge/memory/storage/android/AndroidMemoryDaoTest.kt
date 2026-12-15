@@ -97,7 +97,7 @@ class AndroidMemoryDaoTest {
             MemoryRecord("m2", MemoryScope.SESSION, s.stableId(), MemoryCategory.PROJECT, "项目名", "项目叫 BotForge 引擎", 0.7, 0.9, SourceType.EXPLICIT_USER, listOf("x"), MemoryStatus.ACTIVE, 1, null, null, s.stableId(), "", 1L, 1L)
         )
         val cn = dao.ftsSearch(listOf("m1", "m2"), "咖啡")
-        assertTrue(cn.containsKey("m1"))
+        assertTrue("fts search should hit m1 for 咖啡, got $cn", cn.containsKey("m1"))
         assertFalse(cn.containsKey("m2"))
         val en = dao.ftsSearch(listOf("m1", "m2"), "botforge")
         assertTrue(en.containsKey("m2"))
