@@ -50,9 +50,7 @@ jobs:
       - name: Android storage build
         run: gradle :memory-storage-android:assembleDebug --stacktrace --no-daemon
       - name: Android storage tests (Robolectric)
-        run: |
-          gradle :memory-storage-android:testDebugUnitTest --stacktrace --no-daemon 2>&1 | tee /tmp/gradle-test.log
-          exit ${PIPESTATUS[0]}
+        run: gradle :memory-storage-android:testDebugUnitTest --stacktrace --no-daemon
       - name: Upload Android test reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -60,46 +58,3 @@ jobs:
           name: android-test-report
           path: memory-storage-android/build/reports/tests/testDebugUnitTest
           retention-days: 14
-      - name: Publish test results to ci-report branch
-        if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          python3 - <<'PY'
-          import base64, json, os, urllib.request, urllib.error
-          token = os.environ.get('GH_TOKEN', '')
-          repo = os.environ.get('GITHUB_REPOSITORY', '')
-          base = 'https://api.github.com/repos/' + repo
-          def req(method, url, data=None):
-              r = urllib.request.Request(url, data=json.dumps(data).encode() if data is not None else None, method=method,
-                                         headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json'})
-              return json.load(urllib.request.urlopen(r, timeout=40))
-          blobs = []
-          report = []
-          for root, dirs, files in os.walk('memory-storage-android/build'):
-              for f in files:
-                  fp = os.path.join(root, f)
-                  report.append('FILE ' + fp)
-                  if f.endswith('.xml') and 'test-results' in root:
-                      content = base64.b64encode(open(fp, 'rb').read()).decode()
-                      blobs.append({'path': f, 'mode': '100644', 'type': 'blob',
-                                    'sha': req('POST', base + '/git/blobs', {'content': content, 'encoding': 'base64'})['sha']})
-          if os.path.exists('/tmp/gradle-test.log'):
-              log = open('/tmp/gradle-test.log', 'rb').read()
-              blobs.append({'path': 'gradle-test.log', 'mode': '100644', 'type': 'blob',
-                            'sha': req('POST', base + '/git/blobs', {'content': base64.b64encode(log).decode(), 'encoding': 'base64'})['sha']})
-              tail = log.decode('utf-8', 'replace')[-8000:]
-              report.append('==== LOG TAIL ===='); report.append(tail)
-          else:
-              report.append('NO_GRADLE_LOG')
-          report_text = chr(10).join(report)
-          blobs.append({'path': 'report.txt', 'mode': '100644', 'type': 'blob',
-                        'sha': req('POST', base + '/git/blobs', {'content': base64.b64encode(report_text.encode()).decode(), 'encoding': 'base64'})['sha']})
-          tree = req('POST', base + '/git/trees', {'tree': blobs})['sha']
-          commit = req('POST', base + '/git/commits', {'message': 'android test report', 'tree': tree})['sha']
-          try:
-              req('POST', base + '/git/refs', {'sha': commit, 'ref': 'refs/heads/ci-report'})
-          except urllib.error.HTTPError:
-              req('PATCH', base + '/git/refs/heads/ci-report', {'sha': commit, 'force': True})
-          print('published', len(blobs), 'files')
-          PY
