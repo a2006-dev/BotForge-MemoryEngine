@@ -27,7 +27,7 @@ android {
 }
 
 group = "com.botforge.memory"
-version = "0.2.3"
+version = "0.2.4"
 
 dependencies {
     api(project(":memory-core"))

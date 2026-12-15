@@ -1,4 +1,4 @@
-# BotForge Memory Engine v0.2.3
+# BotForge Memory Engine v0.2.4
 
 独立记忆引擎（Kotlin/JVM + 协程），提供会话隔离的原始消息、结构化摘要、长期记忆、任务上下文、基于 Token 预算的自动上下文压缩和 SQLite FTS5 检索。
 
@@ -28,7 +28,7 @@ gradle :memory-storage-android:testDebugUnitTest   # 需要 Android SDK 34
 - **幂等写入**：每条记忆有 `dedup_key`（SHA-256）；相同作用域/分类/标题/内容合并来源与版本，不新增重复记录。`insertMessage` 以 `(session_id, message_id)` 唯一约束幂等。
 - **Token 预算压缩**：`usage = 历史Token / 可用历史预算`，超过 `compactThreshold`（默认 0.60）或历史超预算时触发；保留最近原文按 **Token 预算** 而非固定条数决定；摘要超预算时由 `SummaryTrimmer` 逐级裁剪；压缩后目标使用率 `targetUsageAfterCompact`（默认 0.38，范围 35%–40%）；摘要生成/校验/存储失败不覆盖旧摘要，可重试。
 - **安全提交**：每会话 `Mutex` 串行；同会话并发压缩去重（后到者 SKIPPED）；原始消息永不删除；工具调用参数/状态/结果引用与任务上下文独立保存。
-- **当前消息去重（v0.2.3 加强）**：`buildContext()` 从历史中排除当前消息 ID（`currentUserMessageId` / `persistCurrentUserMessage`），并去除末尾同内容重复消息；自动压缩时这些排除 ID 通过 `CompactionParams.excludeMessageIds` 传入 `CompactionEngine`，压缩只处理第一个被排除消息之前的消息，摘要的 `coveredUntilMessageId` 不会跨过当前消息，因此当前消息不会同时出现在摘要和 `CURRENT_USER_MESSAGE` 块中，历史消息仍正常参与压缩。
+- **当前消息去重（v0.2.4 加强）**：`buildContext()` 从历史中排除当前消息 ID（`currentUserMessageId` / `persistCurrentUserMessage`），并去除末尾同内容重复消息；自动压缩时这些排除 ID 通过 `CompactionParams.excludeMessageIds` 传入 `CompactionEngine`，压缩只处理第一个被排除消息之前的消息，摘要的 `coveredUntilMessageId` 不会跨过当前消息，因此当前消息不会同时出现在摘要和 `CURRENT_USER_MESSAGE` 块中，历史消息仍正常参与压缩。 `persistCurrentUserMessage = true` 且未显式传 `currentUserMessageId` 时，每次调用生成独立的 `cur:` 消息 ID（基于会话、内容、进程内单调序号与 `nanoTime`），同一会话中内容相同的两条消息不会被 `insertMessage` 的幂等约束吞掉；显式传入 `currentUserMessageId` 时仍保持原有幂等语义。
 - **Tokenizer 注册**：`TokenizerRegistry.register(counter)` / `registerForModel(modelId, counter)` / `counterFor(modelId, name)`；默认保守估算（CJK 1 字≈1 token，其他 4 字符≈1 token），可接入模型官方 tokenizer。
 - **存储升级**：schema 版本通过 `PRAGMA user_version` / `SQLiteOpenHelper.onUpgrade` 迁移。v1→v2 新增 `extraction_watermark` 与 `dedup_key`；v2→v3 在回填 `dedup_key` 后把同一去重键下较旧的历史记录标为 `SUPERSEDED`，再为活跃状态（`ACTIVE`/`PENDING_CONFIRM`/`CONFLICT`）创建部分唯一索引 `idx_memories_dedup_live`，新库建库时执行同一套逻辑，JVM/Android 行为一致。
 - **Android FTS 降级**：检索优先级 FTS5 → FTS4 → 普通 `memory_index`。运行时 FTS 查询/写入抛异常或检索结果为空时自动切到普通索引，并完整重建 `memory_index`（覆盖全部未删除历史记忆与后续新记忆），不会出现已有记录搜不到的状态。
@@ -63,5 +63,5 @@ engine.compactContext(session)
 
 ## 测试
 
-- JVM：`MemoryEngineTest`（21 项）+ `V02ConsistencyTest`（13 项）+ `V021BudgetSafetyTest`（6 项：长系统提示词/大量工具定义预算不足、长期记忆裁剪、任务上下文裁剪、target=0 摘要裁剪与不虚报成功、极端长消息与摘要裁剪、tokenBudget 优先级）+ `V021DedupMigrationTest`（2 项：新库唯一去重约束、v2 历史重复迁移）+ `V022StabilityFixTest`（5 项：提取非法输出不推进水位、检索排除非 ACTIVE、压缩与上下文使用同一 tokenizer、过期摘要提交被拒绝、并发覆盖时压缩失败）。 + `V023CurrentMessageTest`（6 项：持久化当前消息在 keepRecent=0/1 下不被重复注入、不被摘要覆盖、历史仍被压缩、非持久化路径保持原行为、显式压缩仍覆盖全历史、被排除尾部消息不阻断历史压缩）。
-- Android：`AndroidMemoryDaoTest`（Robolectric，sdk 26：消息幂等、记忆 CRUD 与隔离、FTS 中文/英文检索、事务回滚、摘要版本与任务上下文、schema 迁移、引擎端到端流程、新装库 dedup 唯一约束、v2 历史重复迁移、FTS 运行时/写入故障降级后历史与新记忆可检索、摘要乐观并发拒绝过期提交）。
+- JVM：`MemoryEngineTest`（21 项）+ `V02ConsistencyTest`（13 项）+ `V021BudgetSafetyTest`（6 项：长系统提示词/大量工具定义预算不足、长期记忆裁剪、任务上下文裁剪、target=0 摘要裁剪与不虚报成功、极端长消息与摘要裁剪、tokenBudget 优先级）+ `V021DedupMigrationTest`（2 项：新库唯一去重约束、v2 历史重复迁移）+ `V022StabilityFixTest`（5 项：提取非法输出不推进水位、检索排除非 ACTIVE、压缩与上下文使用同一 tokenizer、过期摘要提交被拒绝、并发覆盖时压缩失败）+ `V023CurrentMessageTest`（6 项：持久化当前消息在 keepRecent=0/1 下不被重复注入、不被摘要覆盖、历史仍被压缩、非持久化路径保持原行为、显式压缩仍覆盖全历史、被排除尾部消息不阻断历史压缩）+ `V024CurrentMessageIdTest`（5 项：同会话内容相同的多条消息均持久化且 ID 唯一、显式 messageId 仍幂等、相同内容仍被自动压缩排除且只注入一次、会话间仍隔离、未持久化时不写库）。
+- Android：`AndroidMemoryDaoTest`（Robolectric，sdk 26：消息幂等、记忆 CRUD 与隔离、FTS 中文/英文检索、事务回滚、摘要版本与任务上下文、schema 迁移、引擎端到端流程、新装库 dedup 唯一约束、v2 历史重复迁移、FTS 运行时/写入故障降级后历史与新记忆可检索、摘要乐观并发拒绝过期提交、同内容多条消息持久化且 ID 唯一、相同内容仍被自动压缩排除）。

@@ -474,6 +474,7 @@ class ContextManager(
     private companion object {
         const val TASK_CONTEXT_SHARE = 0.20
         const val MEMORY_SHARE = 0.25
+        val currentMessageSeq = java.util.concurrent.atomic.AtomicLong()
     }
 
     suspend fun buildContext(request: ContextRequest): ContextResult {
@@ -489,7 +490,7 @@ class ContextManager(
         val excludeIds = request.excludeMessageIds.toMutableSet()
         if (request.currentUserMessageId != null) excludeIds += request.currentUserMessageId
         if (request.persistCurrentUserMessage) {
-            val mid = request.currentUserMessageId ?: stableCurrentMessageId(sessionId, request.currentUserMessage)
+            val mid = request.currentUserMessageId ?: newCurrentMessageId(sessionId, request.currentUserMessage)
             val now = clock()
             dao.run { d ->
                 d.ensureSession(request.session, now)
@@ -798,8 +799,11 @@ class ContextManager(
         return if (lo <= 0) "" else text.substring(0, lo)
     }
 
-    private fun stableCurrentMessageId(sessionId: String, content: String): String =
-        "cur:" + sha256Hex("$sessionId|$content").take(32)
+    private fun newCurrentMessageId(sessionId: String, content: String): String {
+        val seq = currentMessageSeq.incrementAndGet()
+        val nonce = "$sessionId|$content|$seq|${System.nanoTime()}"
+        return "cur:" + sha256Hex(nonce).take(32)
+    }
 
     private suspend fun loadRecent(
         sessionId: String,

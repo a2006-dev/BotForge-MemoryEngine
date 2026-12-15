@@ -176,6 +176,62 @@ class AndroidMemoryDaoTest {
     }
 
     @Test
+    fun identicalContentMessagesPersistWithDistinctIds() = runBlocking {
+        val s = session("dupmsg")
+        val gen = object : SummaryGenerator {
+            override suspend fun generate(input: SummaryInput): String = summaryJson()
+        }
+        val engine = MemoryOrchestrator(dao, EngineConfig(modelId = "mock"), gen, null, null)
+        val req = ContextRequest(
+            session = s, currentUserMessage = "重复的同一句话", modelContextWindow = 8192,
+            maxOutputTokens = 256, persistCurrentUserMessage = true, modelId = "mock",
+        )
+        engine.buildContext(req)
+        engine.buildContext(req)
+        engine.buildContext(req)
+        val persisted = engine.getMessages(s)
+        assertEquals("三条内容相同的消息都必须持久化", 3, persisted.size)
+        assertEquals("每条消息 ID 必须唯一", 3, persisted.map { it.messageId }.toSet().size)
+        assertTrue(persisted.all { it.messageId.startsWith("cur:") })
+
+        engine.buildContext(req.copy(currentUserMessageId = "fixed-id"))
+        engine.buildContext(req.copy(currentUserMessageId = "fixed-id"))
+        val all = engine.getMessages(s)
+        assertEquals("显式 messageId 仍保持幂等", 4, all.size)
+        assertEquals(1, all.count { it.messageId == "fixed-id" })
+    }
+
+    @Test
+    fun identicalContentExcludedFromAutoCompactionOnAndroid() = runBlocking {
+        val s = session("compactdup")
+        val gen = object : SummaryGenerator {
+            override suspend fun generate(input: SummaryInput): String = summaryJson()
+        }
+        val engine = MemoryOrchestrator(
+            dao,
+            EngineConfig(modelContextWindow = 300, maxOutputTokens = 60, keepRecentMessages = 0, modelId = "mock"),
+            gen, null, null,
+        )
+        for (i in 1..8) engine.appendMessage(s, msg("m$i", "x".repeat(80)))
+        val ctx = engine.buildContext(
+            ContextRequest(
+                session = s, currentUserMessage = "重复的同一句话", modelContextWindow = 300,
+                maxOutputTokens = 60, keepRecentMessages = 0, persistCurrentUserMessage = true, modelId = "mock",
+            )
+        )
+        assertTrue(ctx.compactionTriggered)
+        assertEquals(1, ctx.blocks.count { it.type == ContextBlockType.CURRENT_USER_MESSAGE })
+        assertTrue(ctx.currentUserMessageInjectedOnce)
+        val current = engine.getMessages(s).last()
+        assertTrue(current.messageId.startsWith("cur:"))
+        val summary = dao.activeSummary(s.stableId())
+        assertNotNull(summary)
+        assertEquals(8L, summary!!.coveredUntilMessageId)
+        assertTrue("摘要不得覆盖当前消息", summary.coveredUntilMessageId < current.id)
+        assertFalse(summary.renderedText.contains("重复的同一句话"))
+    }
+
+    @Test
     fun schemaMigrationFromVersion1() {
         val dbName = "legacy_memory.db"
         context.deleteDatabase(dbName)

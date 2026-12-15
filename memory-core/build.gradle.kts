@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "com.botforge.memory"
-version = "0.2.3"
+version = "0.2.4"
 
 dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
