@@ -63,12 +63,27 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p /tmp/ci-report/android
-          cp -r memory-storage-android/build/test-results/testDebugUnitTest/* /tmp/ci-report/android/ 2>/dev/null || true
-          cd /tmp/ci-report
-          git init -q -b ci-report
-          git config user.email ci@botforge.local
-          git config user.name ci-bot
-          git add -A
-          git commit -q -m "test results" || true
-          git push -q -f https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git ci-report
+          python3 - <<'PY'
+          import base64, json, os, urllib.request, glob
+          token = os.environ['GH_TOKEN']
+          repo = os.environ['GITHUB_REPOSITORY']
+          base = 'https://api.github.com/repos/' + repo
+          def req(method, url, data=None):
+              r = urllib.request.Request(url, data=json.dumps(data).encode() if data is not None else None, method=method,
+                                         headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json'})
+              return json.load(urllib.request.urlopen(r, timeout=40))
+          blobs = []
+          for f in glob.glob('memory-storage-android/build/test-results/testDebugUnitTest/*.xml'):
+              content = base64.b64encode(open(f, 'rb').read()).decode()
+              blobs.append({'path': os.path.basename(f), 'mode': '100644', 'type': 'blob',
+                            'sha': req('POST', base + '/git/blobs', {'content': content, 'encoding': 'base64'})['sha']})
+          if not blobs:
+              print('no xml files'); raise SystemExit(0)
+          tree = req('POST', base + '/git/trees', {'tree': blobs})['sha']
+          commit = req('POST', base + '/git/commits', {'message': 'android test results', 'tree': tree})['sha']
+          try:
+              req('POST', base + '/git/refs', {'sha': commit, 'ref': 'refs/heads/ci-report'})
+          except urllib.error.HTTPError:
+              req('PATCH', base + '/git/refs/heads/ci-report', {'sha': commit, 'force': True})
+          print('published', len(blobs), 'files')
+          PY
