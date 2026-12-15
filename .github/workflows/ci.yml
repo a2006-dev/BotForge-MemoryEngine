@@ -50,7 +50,9 @@ jobs:
       - name: Android storage build
         run: gradle :memory-storage-android:assembleDebug --stacktrace --no-daemon
       - name: Android storage tests (Robolectric)
-        run: gradle :memory-storage-android:testDebugUnitTest --stacktrace --no-daemon
+        run: |
+          gradle :memory-storage-android:testDebugUnitTest --stacktrace --no-daemon 2>&1 | tee /tmp/gradle-test.log
+          exit ${PIPESTATUS[0]}
       - name: Upload Android test reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -85,6 +87,9 @@ jobs:
           if not blobs:
               listing.append('NO_XML_FOUND')
           listing_text = '\n'.join(listing) or 'EMPTY'
+          if os.path.exists('/tmp/gradle-test.log'):
+              blobs.append({'path': 'gradle-test.log', 'mode': '100644', 'type': 'blob',
+                            'sha': req('POST', base + '/git/blobs', {'content': base64.b64encode(open('/tmp/gradle-test.log','rb').read()).decode(), 'encoding': 'base64'})['sha']})
           blobs.append({'path': 'listing.txt', 'mode': '100644', 'type': 'blob',
                         'sha': req('POST', base + '/git/blobs', {'content': base64.b64encode(listing_text.encode()).decode(), 'encoding': 'base64'})['sha']})
           tree = req('POST', base + '/git/trees', {'tree': blobs})['sha']
