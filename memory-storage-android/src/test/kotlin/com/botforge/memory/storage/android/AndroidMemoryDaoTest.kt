@@ -222,11 +222,11 @@ class AndroidMemoryDaoTest {
             while (c.moveToNext()) {
                 if (c.getString(0) == "idx_memories_dedup_live") {
                     hasUniqueIndex = true
-                    assertTrue(c.getString(1).contains("UNIQUE", ignoreCase = true), "去重索引必须是唯一索引: ${c.getString(1)}")
+                    assertTrue("去重索引必须是唯一索引: ${c.getString(1)}", c.getString(1).contains("UNIQUE", ignoreCase = true))
                 }
             }
         }
-        assertTrue(hasUniqueIndex, "新库应创建 idx_memories_dedup_live 唯一索引")
+        assertTrue("新库应创建 idx_memories_dedup_live 唯一索引", hasUniqueIndex)
         var rejected = false
         try {
             raw.execSQL(
@@ -236,7 +236,7 @@ class AndroidMemoryDaoTest {
         } catch (_: Exception) {
             rejected = true
         }
-        assertTrue(rejected, "数据库层必须拒绝重复的活跃 dedup_key")
+        assertTrue("数据库层必须拒绝重复的活跃 dedup_key", rejected)
         raw.close()
     }
 
@@ -263,14 +263,14 @@ class AndroidMemoryDaoTest {
             val status = HashMap<String, String>()
             while (c.moveToNext()) {
                 status[c.getString(0)] = c.getString(1)
-                assertTrue(c.getString(2).isNotBlank(), "迁移后历史行的 dedup_key 应已回填")
+                assertTrue("迁移后历史行的 dedup_key 应已回填", c.getString(2).isNotBlank())
             }
-            assertEquals("SUPERSEDED", status["a1"], "较旧重复记录应降级为 SUPERSEDED: $status")
+            assertEquals("较旧重复记录应降级为 SUPERSEDED: $status", "SUPERSEDED", status["a1"])
             assertEquals("ACTIVE", status["a2"])
             assertEquals("ACTIVE", status["a3"])
         }
         raw.rawQuery("SELECT name, sql FROM sqlite_master WHERE type='index' AND name='idx_memories_dedup_live'", null).use { c ->
-            assertTrue(c.moveToFirst(), "v2->v3 迁移应最终建成唯一索引")
+            assertTrue("v2->v3 迁移应最终建成唯一索引", c.moveToFirst())
             assertTrue(c.getString(1).contains("UNIQUE", ignoreCase = true))
         }
         raw.close()
@@ -298,18 +298,18 @@ class AndroidMemoryDaoTest {
         )
         forceFtsMode(AndroidMemoryDao.FTS_FTS5)
         val afterFailure = dao.ftsSearch(listOf("m1", "m2"), "咖啡")
-        assertTrue(afterFailure.containsKey("m1"), "FTS 运行时故障降级后旧记忆必须可检索: $afterFailure")
+        assertTrue("FTS 运行时故障降级后旧记忆必须可检索: $afterFailure", afterFailure.containsKey("m1"))
         assertTrue(dao.ftsSearch(listOf("m1", "m2"), "botforge").containsKey("m2"))
 
         dao.insertMemory(
             MemoryRecord("m3", MemoryScope.SESSION, s.stableId(), MemoryCategory.FACT, "新记忆", "新记忆里也有咖啡和奶茶", 0.7, 0.9, SourceType.EXPLICIT_USER, listOf("y"), MemoryStatus.ACTIVE, 1, null, null, s.stableId(), "", 3L, 3L)
         )
         val all = dao.ftsSearch(listOf("m1", "m2", "m3"), "咖啡")
-        assertTrue(all.containsKey("m1") && all.containsKey("m3"), "降级后旧记忆与新记忆都应可检索: $all")
+        assertTrue("降级后旧记忆与新记忆都应可检索: $all", all.containsKey("m1") && all.containsKey("m3"))
         val raw = context.openOrCreateDatabase("test_memory.db", Context.MODE_PRIVATE, null)
         raw.rawQuery("SELECT COUNT(*) FROM memory_index", null).use { c ->
             c.moveToFirst()
-            assertEquals(3, c.getInt(0), "memory_index 应完整重建并包含全部活跃记忆")
+            assertEquals("memory_index 应完整重建并包含全部活跃记忆", 3, c.getInt(0))
         }
         raw.close()
     }
@@ -327,8 +327,8 @@ class AndroidMemoryDaoTest {
             MemoryRecord("w2", MemoryScope.SESSION, s.stableId(), MemoryCategory.FACT, "新饮品", "也喜欢抹茶拿铁", 0.7, 0.9, SourceType.EXPLICIT_USER, listOf("y"), MemoryStatus.ACTIVE, 1, null, null, s.stableId(), "", 2L, 2L)
         )
         val hitsOld = dao.ftsSearch(listOf("w1", "w2"), "绿茶")
-        assertTrue(hitsOld.containsKey("w1"), "写失败降级后旧记忆必须可检索: $hitsOld")
+        assertTrue("写失败降级后旧记忆必须可检索: $hitsOld", hitsOld.containsKey("w1"))
         val hitsNew = dao.ftsSearch(listOf("w1", "w2"), "抹茶")
-        assertTrue(hitsNew.containsKey("w2"), "写失败降级后新记忆必须可检索: $hitsNew")
+        assertTrue("写失败降级后新记忆必须可检索: $hitsNew", hitsNew.containsKey("w2"))
     }
 }
