@@ -58,3 +58,11 @@ jobs:
           name: android-test-report
           path: memory-storage-android/build/reports/tests/testDebugUnitTest
           retention-days: 14
+      - name: Publish test results
+        if: always()
+        run: |
+          if [ -d memory-storage-android/build/test-results/testDebugUnitTest ]; then
+            rm -rf /tmp/report && mkdir -p /tmp/report/android && cp -r memory-storage-android/build/test-results/testDebugUnitTest/. /tmp/report/android/
+            cd /tmp/report && git init -q && git add . && git -c user.email=ci@botforge -c user.name=ci commit -qm report
+            git push -f https://x-access-token:${{ github.token }}@github.com/a2006-dev/BotForge-MemoryEngine.git HEAD:refs/heads/ci-report
+          fi
