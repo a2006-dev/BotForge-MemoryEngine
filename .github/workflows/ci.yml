@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  test:
+  jvm:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,12 +18,40 @@ jobs:
       - uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: '8.10.2'
-      - name: Test
-        run: gradle test --stacktrace --no-daemon
-      - name: Upload test report
+      - name: JVM core + storage tests
+        run: gradle :memory-core:test :memory-storage-jvm:test --stacktrace --no-daemon
+      - name: Upload JVM test reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-report
-          path: build/reports/tests/test
+          name: jvm-test-report
+          path: |
+            memory-core/build/reports/tests/test
+            memory-storage-jvm/build/reports/tests/test
+          retention-days: 14
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-34 build-tools;34.0.0 platform-tools'
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.10.2'
+      - name: Android storage build
+        run: gradle :memory-storage-android:assembleDebug --stacktrace --no-daemon
+      - name: Android storage tests (Robolectric)
+        run: gradle :memory-storage-android:testDebugUnitTest --stacktrace --no-daemon
+      - name: Upload Android test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-test-report
+          path: memory-storage-android/build/reports/tests/testDebugUnitTest
           retention-days: 14

@@ -1,0 +1,199 @@
+package com.botforge.memory.storage.android
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import com.botforge.memory.*
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [26])
+class AndroidMemoryDaoTest {
+
+    private lateinit var context: Context
+    private lateinit var dao: AndroidMemoryDao
+
+    @Before
+    fun setUp() {
+        context = RuntimeEnvironment.getApplication()
+        context.deleteDatabase("test_memory.db")
+        dao = AndroidMemoryDao(context, "test_memory.db")
+    }
+
+    @After
+    fun tearDown() {
+        dao.close()
+        context.deleteDatabase("test_memory.db")
+    }
+
+    private fun session(chat: String = "u1", type: ChatType = ChatType.PRIVATE) =
+        SessionKey("qq", "bot1", type, chat)
+
+    private fun msg(id: String, content: String) = MemoryMessage(role = MessageRole.USER, content = content, messageId = id)
+
+    private fun summaryJson(conv: String = "摘要"): String = Json.stringify(
+        StructuredSummaryJson.toMap(StructuredSummary(conversationSummary = conv, userFacts = listOf("f"), recentContext = "r"))
+    )
+
+    @Test
+    fun messagesPersistAndAreIdempotent() {
+        val s = session()
+        dao.ensureSession(s, 1L)
+        val first = dao.insertMessage(s.stableId(), msg("m1", "你好"))
+        val second = dao.insertMessage(s.stableId(), msg("m1", "你好"))
+        assertEquals(first.id, second.id)
+        assertEquals(1, dao.messages(s.stableId(), 0, 100).size)
+        assertEquals(1, dao.messageCount(s.stableId(), 0, 10))
+        assertEquals("你好", dao.messageById(s.stableId(), "m1")?.content)
+    }
+
+    @Test
+    fun memoriesCrudAndScopeIsolation() {
+        val s = session("u1")
+        val other = session("g1", ChatType.GROUP)
+        dao.ensureSession(s, 1L)
+        dao.ensureSession(other, 1L)
+        val record = MemoryRecord(
+            "mem1", MemoryScope.SESSION, s.stableId(), MemoryCategory.FACT, "城市", "上海", 0.8, 0.9,
+            SourceType.EXPLICIT_USER, listOf("m1"), MemoryStatus.ACTIVE, 1, null, null, s.stableId(), "", 1L, 1L,
+        )
+        val inserted = dao.insertMemory(record)
+        assertEquals("mem1", inserted.memoryId)
+        assertTrue(inserted.dedupKey.isNotBlank())
+        assertEquals(1, dao.memoriesInScope(s.stableId(), false).size)
+        assertTrue(dao.memoriesInScope(other.stableId(), false).isEmpty())
+        assertTrue(dao.memoriesInScope(other.stableId(), true).isEmpty())
+
+        val updated = inserted.copy(content = "北京", version = 2, updatedAt = 2L)
+        assertTrue(dao.updateMemory(updated))
+        assertEquals("北京", dao.getMemory("mem1")?.content)
+        assertNotNull(dao.findMemoryByDedupKey(inserted.dedupKey))
+
+        val deleted = updated.copy(status = MemoryStatus.DELETED, updatedAt = 3L)
+        assertTrue(dao.updateMemory(deleted))
+        assertTrue(dao.memoriesInScope(s.stableId(), false).isEmpty())
+    }
+
+    @Test
+    fun fts5ChineseAndEnglishSearch() {
+        val s = session("fts")
+        dao.ensureSession(s, 1L)
+        dao.insertMemory(
+            MemoryRecord("m1", MemoryScope.SESSION, s.stableId(), MemoryCategory.PREFERENCE, "咖啡偏好", "我喜欢喝美式咖啡", 0.7, 0.9, SourceType.EXPLICIT_USER, listOf("x"), MemoryStatus.ACTIVE, 1, null, null, s.stableId(), "", 1L, 1L)
+        )
+        dao.insertMemory(
+            MemoryRecord("m2", MemoryScope.SESSION, s.stableId(), MemoryCategory.PROJECT, "项目名", "项目叫 BotForge 引擎", 0.7, 0.9, SourceType.EXPLICIT_USER, listOf("x"), MemoryStatus.ACTIVE, 1, null, null, s.stableId(), "", 1L, 1L)
+        )
+        val cn = dao.ftsSearch(listOf("m1", "m2"), "咖啡")
+        assertTrue(cn.containsKey("m1"))
+        assertFalse(cn.containsKey("m2"))
+        val en = dao.ftsSearch(listOf("m1", "m2"), "botforge")
+        assertTrue(en.containsKey("m2"))
+        val ids = dao.memoriesInScope(s.stableId(), false).map { it.memoryId }
+        assertEquals(setOf("m1", "m2"), ids.toSet())
+    }
+
+    @Test
+    fun transactionRollbackAndCommit() {
+        val s = session("tx")
+        dao.ensureSession(s, 1L)
+        dao.insertMessage(s.stableId(), msg("m1", "a"))
+        try {
+            dao.transaction { tx ->
+                tx.insertMemory(
+                    MemoryRecord("txmem", MemoryScope.SESSION, s.stableId(), MemoryCategory.FACT, "t", "c", 0.5, 0.5, SourceType.EXPLICIT_USER, listOf("m1"), MemoryStatus.ACTIVE, 1, null, null, s.stableId(), "", 1L, 1L)
+                )
+                throw IllegalStateException("boom")
+            }
+        } catch (_: IllegalStateException) {
+        }
+        assertEquals(0, dao.countMemories())
+        assertTrue(dao.transaction { tx -> tx.compareAndSetExtractionWatermark(s.stableId(), 0L, 1L) })
+        assertEquals(1L, dao.extractionWatermark(s.stableId()))
+        assertFalse(dao.compareAndSetExtractionWatermark(s.stableId(), 0L, 2L))
+        assertEquals(1L, dao.extractionWatermark(s.stableId()))
+    }
+
+    @Test
+    fun summariesVersionsAndTaskContext() {
+        val s = session("sum")
+        dao.ensureSession(s, 1L)
+        val summary = StructuredSummary(conversationSummary = "第一版", decisions = listOf("d"), recentContext = "r")
+        val first = dao.insertSummary(
+            SessionSummaryRecord(0, s.stableId(), 0, 1, 5, summary, StructuredSummaryJson.render(summary), 12, true, "mock", 1L)
+        )
+        assertEquals(1, first.version)
+        assertTrue(first.isActive)
+        val second = dao.insertSummary(
+            SessionSummaryRecord(0, s.stableId(), 0, 6, 9, summary, StructuredSummaryJson.render(summary), 12, true, "mock", 2L)
+        )
+        assertEquals(2, second.version)
+        val hist = dao.summaryHistory(s.stableId())
+        assertEquals(listOf(1, 2), hist.map { it.version })
+        assertEquals(listOf(false, true), hist.map { it.isActive })
+        assertEquals(2, dao.activeSummary(s.stableId())?.version)
+
+        val ctx = TaskContextRecord(s.stableId(), goal = "目标", completedSteps = listOf("a"), currentStep = "b", decisions = listOf("c"), pendingQuestions = listOf("q"), toolStates = mapOf("t" to "ok"))
+        dao.upsertTaskContext(ctx)
+        val loaded = dao.taskContext(s.stableId())
+        assertEquals("目标", loaded?.goal)
+        assertEquals(mapOf("t" to "ok"), loaded?.toolStates)
+    }
+
+    @Test
+    fun schemaMigrationFromVersion1() {
+        val dbName = "legacy_memory.db"
+        context.deleteDatabase(dbName)
+        val legacy = context.openOrCreateDatabase(dbName, Context.MODE_PRIVATE, null)
+        legacy.execSQL("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, platform TEXT NOT NULL, bot_account_id TEXT NOT NULL, chat_type TEXT NOT NULL, chat_id TEXT NOT NULL, created_at INTEGER NOT NULL, last_active_at INTEGER NOT NULL)")
+        legacy.execSQL("CREATE TABLE memories (memory_id TEXT PRIMARY KEY, scope TEXT NOT NULL, scope_id TEXT NOT NULL, session_id TEXT NOT NULL, category TEXT NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL, importance REAL NOT NULL, confidence REAL NOT NULL, source_type TEXT NOT NULL, source_message_ids TEXT NOT NULL, status TEXT NOT NULL, version INTEGER NOT NULL, supersedes_id TEXT, conflict_group TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")
+        val sessionId = session("legacy").stableId()
+        legacy.execSQL("INSERT INTO sessions VALUES (?,?,?,?,?,?,?)", arrayOf(sessionId, "qq", "bot1", "PRIVATE", "legacy", 1L, 1L))
+        legacy.execSQL("INSERT INTO memories VALUES ('old1','SESSION',?,?,'FACT','城市','北京',0.8,0.9,'EXPLICIT_USER','[\"m1\"]','ACTIVE',1,NULL,NULL,1,1)", arrayOf(sessionId, sessionId))
+        legacy.version = 1
+        legacy.close()
+
+        var migrated: Pair<Int, Int>? = null
+        val migratedDao = AndroidMemoryDao(context, dbName) { from, to -> migrated = from to to }
+        assertEquals(1 to 2, migrated)
+        val old = migratedDao.getMemory("old1")
+        assertNotNull(old)
+        assertTrue(old!!.dedupKey.isNotBlank())
+        assertNull(migratedDao.findMemoryByDedupKey("nonexistent"))
+        migratedDao.ensureSession(session("legacy"), 2L)
+        assertEquals(0L, migratedDao.extractionWatermark(sessionId))
+        migratedDao.close()
+        context.deleteDatabase(dbName)
+    }
+
+    @Test
+    fun engineWorksOnAndroidStorage() = runBlocking {
+        val s = session("engine")
+        val gen = object : SummaryGenerator {
+            override suspend fun generate(input: SummaryInput): String = summaryJson("安卓摘要")
+        }
+        val engine = MemoryOrchestrator(dao, EngineConfig(modelContextWindow = 8192, maxOutputTokens = 256, keepRecentMessages = 1, modelId = "m"), gen, RuleBasedMemoryExtractor(), null)
+        engine.appendMessage(s, msg("m1", "记住 我喜欢蓝色"))
+        val extracted = engine.extractMemories(s)
+        assertEquals(1, extracted.size)
+        assertEquals(1, engine.retrieve(MemoryQuery(s, "蓝色")).size)
+        for (i in 2..4) engine.appendMessage(s, msg("m$i", "消息$i"))
+        val r = engine.compactContext(s)
+        assertTrue(r.succeeded)
+        assertEquals(4, engine.getMessages(s).size)
+        val ctx = engine.buildContext(ContextRequest(session = s, currentUserMessage = "继续", modelContextWindow = 8192, maxOutputTokens = 256, keepRecentMessages = 1, modelId = "m"))
+        assertEquals("安卓摘要", ctx.blocks.first { it.type == ContextBlockType.SUMMARY }.text.substringAfter("conversation_summary: ").substringBefore("\n"))
+    }
+}

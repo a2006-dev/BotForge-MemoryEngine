@@ -26,11 +26,48 @@ class ConservativeTokenCounter(override val name: String = "conservative") : Tok
 
 object TokenizerRegistry {
     const val DEFAULT = "conservative"
-    private val counters: Map<String, TokenCounter> = mapOf(
-        "conservative" to ConservativeTokenCounter("conservative"),
-    )
-    fun get(name: String = DEFAULT): TokenCounter = counters[name] ?: ConservativeTokenCounter(name)
-    fun known(name: String): Boolean = name in counters
+
+    private val counters = LinkedHashMap<String, TokenCounter>()
+    private val modelBindings = LinkedHashMap<String, TokenCounter>()
+    private val locks = Any()
+
+    init {
+        register(ConservativeTokenCounter())
+    }
+
+    fun register(counter: TokenCounter) {
+        synchronized(locks) { counters[counter.name] = counter }
+    }
+
+    fun registerForModel(modelId: String, counter: TokenCounter) {
+        synchronized(locks) { modelBindings[modelId] = counter }
+    }
+
+    fun unregister(name: String): TokenCounter? = synchronized(locks) { counters.remove(name) }
+
+    fun get(name: String = DEFAULT): TokenCounter = synchronized(locks) {
+        counters[name] ?: ConservativeTokenCounter(name)
+    }
+
+    fun forModel(modelId: String, fallbackName: String = DEFAULT): TokenCounter = synchronized(locks) {
+        modelBindings[modelId] ?: counters[fallbackName] ?: ConservativeTokenCounter(fallbackName)
+    }
+
+    fun resetCustomizations() {
+        synchronized(locks) {
+            val default = counters[DEFAULT]
+            counters.clear()
+            counters[DEFAULT] = default ?: ConservativeTokenCounter()
+            modelBindings.clear()
+        }
+    }
+
+    fun known(name: String): Boolean = synchronized(locks) { name in counters }
+
+    fun counterFor(modelId: String, requestedName: String? = null): TokenCounter {
+        if (!requestedName.isNullOrBlank() && known(requestedName)) return get(requestedName)
+        return forModel(modelId, requestedName ?: DEFAULT)
+    }
 }
 
 data class ModelRequest(

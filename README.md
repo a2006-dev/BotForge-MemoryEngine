@@ -1,48 +1,59 @@
-# BotForge Memory Engine v0.1
+# BotForge Memory Engine v0.2
 
-独立于 Agent / QQ 接入层的记忆基础设施（Kotlin/JVM + 协程 + JDBC SQLite + FTS5）。
-不做 UI、不做聊天、不做 Agent、不绑定模型供应商；供 BotForge 等宿主作为库依赖嵌入。
+独立记忆引擎（Kotlin/JVM + 协程），提供会话隔离的原始消息、结构化摘要、长期记忆、任务上下文、基于 Token 预算的自动上下文压缩和 SQLite FTS5 检索。
+
+不依赖 QQ / UI / 具体 Agent，核心逻辑与存储实现分离，可嵌入 BotForge Android 应用（minSdk 26）或独立 JVM 服务。
 
 ## 模块结构
 
-| 模块 | 文件 | 职责 |
-|---|---|---|
-| 数据模型 | `Models.kt` | `SessionKey` / `ChatType`、`MessageRecord`、`MemoryRecord`、`StructuredSummary`、`SessionSummaryRecord`、`TaskContextRecord`、`ContextRequest`、`TokenBudget`、`MemoryQuery`、`ScoredMemory`、`MemoryCandidate` |
-| JSON 与校验 | `Json.kt` | 极简 JSON 解析/序列化；`StructuredSummaryJson` 对 10 个固定键做严格校验（缺键/类型不符即判无效） |
-| 契约接口 | `Contracts.kt` | `TokenCounter`、`ModelInvoker`、`SummaryGenerator`、`MemoryExtractor`、`MemoryConflictResolver`、`MemoryEngine`、`SecretGuard` |
-| 存储层 | `Storage.kt` | `MemoryDao` 接口 + `SqliteMemoryDao`（其他模块不直接执行 SQL）；`FtsTokenizer` 负责中文分词 |
-| 引擎 | `Engines.kt` | `MemoryManager`（作用域/去重/冲突/评分）、`CompactionEngine`（互斥压缩+安全提交）、`ContextManager`（预算与上下文重建） |
-| 编排与适配 | `Orchestrator.kt` | `MemoryOrchestrator`（公开 API 唯一入口）、`PromptSummaryGenerator` / `PromptMemoryExtractor` / `PromptConflictResolver`（基于 `ModelInvoker`）、`MemoryEngines` 装配工厂 |
+| 模块 | 内容 |
+|---|---|
+| `memory-core` | 数据模型、契约接口、记忆管理、压缩引擎、上下文管理、编排 API、Token 注册表。**不包含任何 `java.sql` 或存储实现**，可运行于 Android 与 JVM。 |
+| `memory-storage-jvm` | JVM SQLite 实现（`org.xerial:sqlite-jdbc`），供桌面 / 服务端使用。 |
+| `memory-storage-android` | Android 原生 `SQLiteDatabase` / `SQLiteOpenHelper` 实现（`minSdk 26`，FTS5 + 旧版降级），不依赖 sqlite-jdbc。 |
+
+`memory-core` 只依赖 `kotlinx-coroutines-core`。两个存储模块实现同一个 `com.botforge.memory.MemoryDao` 契约。
+
+## 构建与测试
+
+    gradle :memory-core:test :memory-storage-jvm:test
+gradle :memory-storage-android:testDebugUnitTest   # 需要 Android SDK 34
+
+要求 JDK 17、Kotlin 1.9.22、Gradle 8.10+。GitHub Actions 会分别跑 JVM 与 Android 两个 job。
 
 ## 关键设计
 
-- **会话隔离**：`SessionKey(platform, botAccountId, chatType, chatId)`，`stableId()` 是数据库主键。`ChatType.PRIVATE/GROUP` 分开，私聊与群聊互不可见；同一会话换 Agent 仍读原记忆（消息保留 `agentId`）。
-- **GLOBAL 记忆**：作用域过滤永远先于相关性检索；`MemoryQuery.includeGlobal` 默认 false，写入 GLOBAL 需 `allowGlobalMemoryWrite=true`，未授权的读/写均被拒绝。
-- **消息追加式**：`appendMessage` 幂等（同会话 `messageId` 唯一）。压缩不删除消息，只推进摘要覆盖水位。工具调用参数、执行状态、结果引用均保留在独立列。
-- **60% 压缩**：`usage = 预计请求 Token / (窗口 - 输出预留)`，超过 `compactThreshold`（默认 0.60）或历史超预算时触发。`TokenCounter` 是可替换抽象（默认 `conservative`：CJK 1 字≈1 token，其他 4 字符≈1 token，向上取整）。
-- **安全提交**：每会话一个 `Mutex`（同会话并发压缩串行、后到者看到水位直接 SKIPPED）；快照 → 生成 → JSON 结构校验 → 覆盖范围校验 → 事务写新版本并激活；任何一步失败返回 `FAILED`，旧摘要保持有效，可重试。压缩期间新消息照常追加且不会被提前覆盖。
-- **摘要版本**：每次压缩插入新版本，`is_active` 标记唯一生效版本，旧版本永久保留；`covered_from_message_id` / `covered_until_message_id` 连续推进。
-- **检索**：SQLite FTS5 虚表 `memory_fts`（`unicode61`）+ CJK 逐字空格分词，`bm25()` 得相关性 R；排序公式 `S = 0.35R + 0.25I + 0.20T + 0.20C`，T 按半衰期指数衰减。支持分类、时间、重要度过滤与 limit。
-- **记忆写入**：提取器只产出 `MemoryCandidate`，必须经 `MemoryManager.ingest()`：作用域校验 → 敏感凭据过滤（`SecretGuard`）→ 同作用域同分类同标题同内容去重合并 → 冲突处理（明确纠正 SUPERSEDE / 解析器判定 / 不确定则旧记忆保持 ACTIVE、新候选 PENDING_CONFIRM 并共享 `conflictGroup`）。`MODEL_INFERRED` 且可信度低于 0.60 默认 PENDING_CONFIRM。
-- **来源追溯**：记忆保留 `sourceMessageIds`、`sourceType`、`confidence`；上下文块 `sourceIds` 指向被注入的记忆。
-- **安全**：API Key / 密码 / 令牌 / 手机号等均不会进入长期记忆；`SecretGuard.redact/forLog` 供日志脱敏。
-- **模型抽象**：引擎不访问网络、不绑定供应商，只依赖 `ModelInvoker`（超时 + `withTimeout`），并支持注入 `SummaryGenerator` / `MemoryExtractor` / `MemoryConflictResolver` 实现。
+- **会话隔离**：`SessionKey(platform, botAccountId, chatType, chatId)`；私聊、群聊、不同群聊、不同机器人账号、不同平台互不可见；同会话换 Agent 仍读原记忆。`GLOBAL` 记忆需显式授权才可读/写。
+- **提取一致性**：`extractMemories()` / `extractMemoriesDetailed()` 先做模型提取与冲突判定，再在同一数据库事务内写入候选并通过 CAS 推进提取水位（`extraction_watermark`）；任何候选失败或水位不匹配都会回滚整个事务，水位不前进，可安全重试。
+- **幂等写入**：每条记忆有 `dedup_key`（SHA-256）；相同作用域/分类/标题/内容合并来源与版本，不新增重复记录。`insertMessage` 以 `(session_id, message_id)` 唯一约束幂等。
+- **Token 预算压缩**：`usage = 历史Token / 可用历史预算`，超过 `compactThreshold`（默认 0.60）或历史超预算时触发；保留最近原文按 **Token 预算** 而非固定条数决定；摘要超预算时由 `SummaryTrimmer` 逐级裁剪；压缩后目标使用率 `targetUsageAfterCompact`（默认 0.38，范围 35%–40%）；摘要生成/校验/存储失败不覆盖旧摘要，可重试。
+- **安全提交**：每会话 `Mutex` 串行；同会话并发压缩去重（后到者 SKIPPED）；原始消息永不删除；工具调用参数/状态/结果引用与任务上下文独立保存。
+- **当前消息去重**：`buildContext()` 从历史中排除当前消息 ID（`currentUserMessageId` / `persistCurrentUserMessage`），并去除末尾同内容重复消息，保证当前用户消息只注入一次。
+- **Tokenizer 注册**：`TokenizerRegistry.register(counter)` / `registerForModel(modelId, counter)` / `counterFor(modelId, name)`；默认保守估算（CJK 1 字≈1 token，其他 4 字符≈1 token），可接入模型官方 tokenizer。
+- **存储升级**：schema 版本通过 `PRAGMA user_version` / `SQLiteOpenHelper.onUpgrade` 迁移，v1→v2 新增 `extraction_watermark` 与 `dedup_key` 并自动回填。
 
 ## 公开 API
 
 ```kotlin
-val dao = SqliteMemoryDao("memengine.db")
+val dao = SqliteMemoryDao("memengine.db")               // JVM
+// val dao = AndroidMemoryDao(context)                  // Android
 val engine: MemoryEngine = MemoryEngines.create(dao, EngineConfig(modelId = "my-model"), invoker = myModelInvoker)
 engine.appendMessage(session, MemoryMessage(role = MessageRole.USER, content = "记住 我喜欢深色模式"))
-val ctx = engine.buildContext(ContextRequest(session = session, currentUserMessage = "你好"))
 engine.extractMemories(session)
+val ctx = engine.buildContext(ContextRequest(session = session, currentUserMessage = "你好"))
 engine.retrieve(MemoryQuery(session, "深色模式"))
 engine.compactContext(session)
-engine.updateMemory(record); engine.deleteMemory(memoryId)
 ```
 
-## 构建与测试
+## 接入 BotForge Android 主项目
 
-    gradle test         # 需要 JDK 17 与 Gradle 8.10+；GitHub Actions 会自动跑
+1. 发布模块到本地 / 私有 Maven，或在主项目 `settings.gradle.kts` 里 `include` 本仓库的 `memory-core` 与 `memory-storage-android`。
+2. 主项目模块依赖：`implementation(project(":memory-storage-android"))`（会传递 `memory-core`）。
+3. 在应用启动时用 `AndroidMemoryDao(applicationContext)` 创建 DAO，注入模型 `ModelInvoker` 构造 `MemoryEngine`。
+4. **不要**加入 `memory-storage-jvm`（`sqlite-jdbc` 不含 Android 原生库，会导致运行时崩溃）。
+5. 引擎的 suspend API 自带 IO 调度（默认 `Dispatchers.Default`），从 `Dispatchers.IO`/主协程调用不会阻塞主线程。
 
-21 个测试覆盖：SessionKey 唯一性、私聊/群聊/不同群聊隔离、同会话换 Agent、消息持久化（含工具调用字段）、长期记忆增改删、摘要版本与覆盖区间、60% 触发、压缩后上下文重建、失败不覆盖旧摘要并可重试、压缩期间新消息不丢、并发压缩互斥去重与并发追加、FTS5 检索与过滤、评分公式、来源追溯、跨会话不交叉与 GLOBAL 授权、敏感凭据阻断、冲突保留历史、模型抽象与失败回退、TokenCounter、任务上下文分离。
+## 测试
+
+- JVM：`MemoryEngineTest`（原有 21 项）+ `V02ConsistencyTest`（13 项：水位回滚与重试、提取器失败、幂等写入、按 Token 预算压缩、摘要裁剪与失败回滚、当前消息去重、多 Tokenizer、工具调用历史保留、多会话并发隔离、事务回滚与 CAS、去重唯一键、跨机器人/平台隔离）。
+- Android：`AndroidMemoryDaoTest`（Robolectric，sdk 26：消息幂等、记忆 CRUD 与隔离、FTS5 中文/英文检索、事务回滚、摘要版本与任务上下文、schema 迁移、引擎在该存储上的端到端流程）。

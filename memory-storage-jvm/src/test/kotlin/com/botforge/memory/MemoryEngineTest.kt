@@ -1,5 +1,7 @@
 package com.botforge.memory
 
+import com.botforge.memory.storage.jvm.SqliteMemoryDao
+
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async

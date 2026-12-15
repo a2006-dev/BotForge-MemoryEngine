@@ -1,96 +1,18 @@
-package com.botforge.memory
+package com.botforge.memory.storage.jvm
 
+import com.botforge.memory.*
 import java.io.File
 import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.ResultSet
 
-interface MemoryDao {
-    fun ensureSession(session: SessionKey, now: Long)
-    fun insertMessage(sessionId: String, message: MemoryMessage): MessageRecord
-    fun messages(sessionId: String, afterId: Long, limit: Int): List<MessageRecord>
-    fun messagesUpTo(sessionId: String, afterId: Long, untilId: Long, limit: Int): List<MessageRecord>
-    fun messageCount(sessionId: String, afterId: Long, untilId: Long): Int
-    fun lastMessageId(sessionId: String): Long
-    fun extractionWatermark(sessionId: String): Long
-    fun setExtractionWatermark(sessionId: String, messageId: Long)
+private const val SCHEMA_VERSION = 2
 
-    fun insertMemory(memory: MemoryRecord)
-    fun updateMemory(memory: MemoryRecord): Boolean
-    fun getMemory(memoryId: String): MemoryRecord?
-    fun memoriesInScope(sessionId: String, includeGlobal: Boolean): List<MemoryRecord>
-    fun ftsSearch(scopedIds: Collection<String>, queryText: String): Map<String, Double>
-    fun countMemories(): Int
-
-    fun insertSummary(summary: SessionSummaryRecord): SessionSummaryRecord
-    fun activeSummary(sessionId: String): SessionSummaryRecord?
-    fun summaryHistory(sessionId: String): List<SessionSummaryRecord>
-
-    fun upsertTaskContext(context: TaskContextRecord): TaskContextRecord
-    fun taskContext(sessionId: String): TaskContextRecord?
-
-    fun <T> transaction(block: () -> T): T
-    fun close()
-}
-
-object FtsTokenizer {
-    fun segment(text: String): String {
-        val sb = StringBuilder(text.length + 16)
-        var i = 0
-        while (i < text.length) {
-            val cp = text.codePointAt(i)
-            i += Character.charCount(cp)
-            if (isCjk(cp)) {
-                sb.append(' ').appendCodePoint(cp).append(' ')
-            } else {
-                sb.appendCodePoint(cp)
-            }
-        }
-        return sb.toString().replace(Regex("\\s+"), " ").trim()
-    }
-
-    fun isCjk(cp: Int): Boolean =
-        cp in 0x4E00..0x9FFF || cp in 0x3400..0x4DBF || cp in 0x3040..0x30FF || cp in 0xAC00..0xD7AF || cp in 0xF900..0xFAFF
-
-    fun buildMatchQuery(queryText: String): String? {
-        val terms = ArrayList<String>()
-        val current = StringBuilder()
-        fun flushCjk() {
-            if (current.isEmpty()) return
-            val chars = current.toString().toCharArray().joinToString(" ")
-            terms.add("\"$chars\"")
-            current.clear()
-        }
-        var i = 0
-        while (i < queryText.length) {
-            val cp = queryText.codePointAt(i)
-            i += Character.charCount(cp)
-            if (isCjk(cp)) {
-                current.appendCodePoint(cp)
-            } else if (Character.isLetterOrDigit(cp) || cp == '_'.code) {
-                flushCjk()
-                val word = StringBuilder().appendCodePoint(cp)
-                while (i < queryText.length) {
-                    val n = queryText.codePointAt(i)
-                    if (isCjk(n) || !(Character.isLetterOrDigit(n) || n == '_'.code)) break
-                    word.appendCodePoint(n)
-                    i += Character.charCount(n)
-                }
-                if (word.isNotEmpty()) terms.add("\"" + word.toString().lowercase() + "\"")
-            } else {
-                flushCjk()
-            }
-        }
-        flushCjk()
-        if (terms.isEmpty()) return null
-
-        return terms.take(12).joinToString(" OR ")
-    }
-}
-
-class SqliteMemoryDao(dbPath: String = ":memory:") : MemoryDao {
+class SqliteMemoryDao(dbPath: String = ":memory:", val migrationListener: ((from: Int, to: Int) -> Unit)? = null) : MemoryDao {
     private val lock = Any()
     private val connection: Connection
+    private var txDepth = 0
+    private var rollbackOnly = false
 
     init {
         Class.forName("org.sqlite.JDBC")
@@ -102,12 +24,31 @@ class SqliteMemoryDao(dbPath: String = ":memory:") : MemoryDao {
             st.execute("PRAGMA busy_timeout=5000")
         }
         createSchema()
+        migrate()
+    }
+
+    private fun userVersion(): Int = connection.createStatement().use { st ->
+        st.executeQuery("PRAGMA user_version").use { rs -> if (rs.next()) rs.getInt(1) else 0 }
+    }
+
+    private fun setUserVersion(v: Int) {
+        connection.createStatement().use { it.execute("PRAGMA user_version = $v") }
+    }
+
+    private fun columnExists(table: String, column: String): Boolean {
+        return connection.createStatement().use { st ->
+            st.executeQuery("PRAGMA table_info($table)").use { rs ->
+                var found = false
+                while (rs.next()) if (rs.getString("name") == column) found = true
+                found
+            }
+        }
     }
 
     private fun createSchema() {
         connection.createStatement().use { st ->
-            st.executeUpdate("""
-                CREATE TABLE IF NOT EXISTS sessions (
+            st.executeUpdate(
+                """CREATE TABLE IF NOT EXISTS sessions (
                     session_id TEXT PRIMARY KEY,
                     platform TEXT NOT NULL,
                     bot_account_id TEXT NOT NULL,
@@ -116,15 +57,10 @@ class SqliteMemoryDao(dbPath: String = ":memory:") : MemoryDao {
                     created_at INTEGER NOT NULL,
                     last_active_at INTEGER NOT NULL,
                     extraction_watermark INTEGER NOT NULL DEFAULT 0
-                )
-            """.trimIndent())
-            try {
-                st.executeUpdate("ALTER TABLE sessions ADD COLUMN extraction_watermark INTEGER NOT NULL DEFAULT 0")
-            } catch (_: Exception) {
-
-            }
-            st.executeUpdate("""
-                CREATE TABLE IF NOT EXISTS messages (
+                )"""
+            )
+            st.executeUpdate(
+                """CREATE TABLE IF NOT EXISTS messages (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     session_id TEXT NOT NULL,
                     message_id TEXT NOT NULL,
@@ -139,11 +75,11 @@ class SqliteMemoryDao(dbPath: String = ":memory:") : MemoryDao {
                     agent_id TEXT,
                     created_at INTEGER NOT NULL,
                     UNIQUE(session_id, message_id)
-                )
-            """.trimIndent())
+                )"""
+            )
             st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)")
-            st.executeUpdate("""
-                CREATE TABLE IF NOT EXISTS memories (
+            st.executeUpdate(
+                """CREATE TABLE IF NOT EXISTS memories (
                     memory_id TEXT PRIMARY KEY,
                     scope TEXT NOT NULL,
                     scope_id TEXT NOT NULL,
@@ -160,20 +96,21 @@ class SqliteMemoryDao(dbPath: String = ":memory:") : MemoryDao {
                     supersedes_id TEXT,
                     conflict_group TEXT,
                     created_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL
-                )
-            """.trimIndent())
+                    updated_at INTEGER NOT NULL,
+                    dedup_key TEXT NOT NULL DEFAULT ''
+                )"""
+            )
             st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope, scope_id, status)")
-            st.executeUpdate("""
-                CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+            st.executeUpdate(
+                """CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
                     memory_id UNINDEXED,
                     title,
                     content,
                     tokenize = 'unicode61 remove_diacritics 2'
-                )
-            """.trimIndent())
-            st.executeUpdate("""
-                CREATE TABLE IF NOT EXISTS session_summaries (
+                )"""
+            )
+            st.executeUpdate(
+                """CREATE TABLE IF NOT EXISTS session_summaries (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     session_id TEXT NOT NULL,
                     version INTEGER NOT NULL,
@@ -186,11 +123,11 @@ class SqliteMemoryDao(dbPath: String = ":memory:") : MemoryDao {
                     generator_model TEXT,
                     created_at INTEGER NOT NULL,
                     UNIQUE(session_id, version)
-                )
-            """.trimIndent())
+                )"""
+            )
             st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_summaries_session ON session_summaries(session_id, version)")
-            st.executeUpdate("""
-                CREATE TABLE IF NOT EXISTS task_contexts (
+            st.executeUpdate(
+                """CREATE TABLE IF NOT EXISTS task_contexts (
                     session_id TEXT PRIMARY KEY,
                     goal TEXT,
                     completed_steps TEXT NOT NULL,
@@ -200,24 +137,100 @@ class SqliteMemoryDao(dbPath: String = ":memory:") : MemoryDao {
                     tool_states TEXT NOT NULL,
                     status TEXT NOT NULL,
                     updated_at INTEGER NOT NULL
-                )
-            """.trimIndent())
+                )"""
+            )
+        }
+    }
+
+    private fun migrate() {
+        val from = userVersion()
+        if (from >= SCHEMA_VERSION) return
+        if (from == 0) {
+            if (!columnExists("sessions", "extraction_watermark")) {
+                connection.createStatement().use { it.executeUpdate("ALTER TABLE sessions ADD COLUMN extraction_watermark INTEGER NOT NULL DEFAULT 0") }
+            }
+            if (!columnExists("memories", "dedup_key")) {
+                connection.createStatement().use { it.executeUpdate("ALTER TABLE memories ADD COLUMN dedup_key TEXT NOT NULL DEFAULT ''") }
+            }
+        }
+        backfillDedupKeys()
+        try {
+            connection.createStatement().use { it.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_dedup_live ON memories(dedup_key) WHERE dedup_key != '' AND status != 'DELETED'") }
+        } catch (_: Exception) {
+            connection.createStatement().use { it.executeUpdate("CREATE INDEX IF NOT EXISTS idx_memories_dedup ON memories(dedup_key)") }
+        }
+        setUserVersion(SCHEMA_VERSION)
+        migrationListener?.invoke(from, SCHEMA_VERSION)
+    }
+
+    private fun backfillDedupKeys() {
+        val rows = connection.createStatement().use { st ->
+            st.executeQuery("SELECT memory_id, scope, scope_id, category, title, content FROM memories WHERE dedup_key = ''").use { rs ->
+                val out = ArrayList<Triple<String, String, String>>()
+                while (rs.next()) {
+                    val key = dedupKeyOf(
+                        MemoryScope.valueOf(rs.getString("scope")), rs.getString("scope_id"),
+                        MemoryCategory.valueOf(rs.getString("category")), rs.getString("title"), rs.getString("content"),
+                    )
+                    out.add(Triple(rs.getString("memory_id"), key, ""))
+                }
+                out
+            }
+        }
+        for ((id, key, _) in rows) {
+            connection.prepareStatement("UPDATE memories SET dedup_key=? WHERE memory_id=?").use { ps ->
+                ps.setString(1, key); ps.setString(2, id); ps.executeUpdate()
+            }
         }
     }
 
     private fun <T> locked(block: () -> T): T = synchronized(lock) { block() }
 
+    private fun <T> inTransaction(block: () -> T): T {
+        if (txDepth > 0) {
+            txDepth++
+            try {
+                return block()
+            } catch (e: Throwable) {
+                rollbackOnly = true
+                throw e
+            } finally {
+                txDepth--
+            }
+        }
+        val previous = connection.autoCommit
+        connection.autoCommit = false
+        txDepth = 1
+        rollbackOnly = false
+        try {
+            val result = block()
+            if (rollbackOnly) {
+                connection.rollback()
+                throw java.sql.SQLException("nested transaction marked rollback-only")
+            }
+            connection.commit()
+            return result
+        } catch (e: Throwable) {
+            try { connection.rollback() } catch (_: Exception) {}
+            throw e
+        } finally {
+            txDepth = 0
+            rollbackOnly = false
+            connection.autoCommit = previous
+        }
+    }
+
     override fun ensureSession(session: SessionKey, now: Long) {
         locked {
-        connection.prepareStatement(
-            """INSERT INTO sessions(session_id, platform, bot_account_id, chat_type, chat_id, created_at, last_active_at)
-               VALUES(?,?,?,?,?,?,?)
-               ON CONFLICT(session_id) DO UPDATE SET last_active_at = excluded.last_active_at"""
-        ).use { ps ->
-            ps.setString(1, session.stableId()); ps.setString(2, session.platform); ps.setString(3, session.botAccountId)
-            ps.setString(4, session.chatType.name); ps.setString(5, session.chatId); ps.setLong(6, now); ps.setLong(7, now)
-            ps.executeUpdate()
-        }
+            connection.prepareStatement(
+                """INSERT INTO sessions(session_id, platform, bot_account_id, chat_type, chat_id, created_at, last_active_at)
+                   VALUES(?,?,?,?,?,?,?)
+                   ON CONFLICT(session_id) DO UPDATE SET last_active_at = excluded.last_active_at"""
+            ).use { ps ->
+                ps.setString(1, session.stableId()); ps.setString(2, session.platform); ps.setString(3, session.botAccountId)
+                ps.setString(4, session.chatType.name); ps.setString(5, session.chatId); ps.setLong(6, now); ps.setLong(7, now)
+                ps.executeUpdate()
+            }
         }
     }
 
@@ -251,6 +264,13 @@ class SqliteMemoryDao(dbPath: String = ":memory:") : MemoryDao {
         ).use { ps ->
             ps.setString(1, sessionId); ps.setLong(2, afterId); ps.setLong(3, untilId); ps.setInt(4, limit.coerceAtLeast(1))
             readMessages(ps.executeQuery())
+        }
+    }
+
+    override fun messageById(sessionId: String, messageId: String): MessageRecord? = locked {
+        connection.prepareStatement("SELECT * FROM messages WHERE session_id=? AND message_id=?").use { ps ->
+            ps.setString(1, sessionId); ps.setString(2, messageId)
+            ps.executeQuery().use { rs -> if (rs.next()) mapMessage(rs) else null }
         }
     }
 
@@ -301,12 +321,28 @@ class SqliteMemoryDao(dbPath: String = ":memory:") : MemoryDao {
         }
     }
 
-    override fun insertMemory(memory: MemoryRecord) = locked {
+    override fun compareAndSetExtractionWatermark(sessionId: String, expected: Long, newValue: Long): Boolean = locked {
+        connection.prepareStatement(
+            "UPDATE sessions SET extraction_watermark=? WHERE session_id=? AND extraction_watermark=?"
+        ).use { ps ->
+            ps.setLong(1, newValue); ps.setString(2, sessionId); ps.setLong(3, expected)
+            ps.executeUpdate() == 1
+        }
+    }
+
+    override fun insertMemory(memory: MemoryRecord): MemoryRecord = locked {
         inTransaction {
+            val key = memory.dedupKey.ifBlank {
+                dedupKeyOf(memory.scope, memory.scopeId, memory.category, memory.title, memory.content)
+            }
+            val existing = findMemoryByDedupKey(key)
+            if (existing != null && existing.memoryId != memory.memoryId && existing.status != MemoryStatus.DELETED) {
+                return@inTransaction existing
+            }
             connection.prepareStatement(
                 """INSERT INTO memories(memory_id, scope, scope_id, session_id, category, title, content, importance,
                    confidence, source_type, source_message_ids, status, version, supersedes_id, conflict_group,
-                   created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+                   created_at, updated_at, dedup_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
             ).use { ps ->
                 ps.setString(1, memory.memoryId); ps.setString(2, memory.scope.name); ps.setString(3, memory.scopeId)
                 ps.setString(4, memory.sessionId); ps.setString(5, memory.category.name); ps.setString(6, memory.title)
@@ -314,10 +350,32 @@ class SqliteMemoryDao(dbPath: String = ":memory:") : MemoryDao {
                 ps.setString(10, memory.sourceType.name); ps.setString(11, memory.sourceMessageIds.toJsonArray())
                 ps.setString(12, memory.status.name); ps.setInt(13, memory.version)
                 ps.setString(14, memory.supersedesId); ps.setString(15, memory.conflictGroup)
-                ps.setLong(16, memory.createdAt); ps.setLong(17, memory.updatedAt)
+                ps.setLong(16, memory.createdAt); ps.setLong(17, memory.updatedAt); ps.setString(18, key)
                 ps.executeUpdate()
             }
-            indexMemory(memory)
+            indexMemory(memory.copy(dedupKey = key))
+            memory.copy(dedupKey = key)
+        }
+    }
+
+    override fun mergeMemorySources(
+        memoryId: String,
+        sourceMessageIds: List<String>,
+        confidence: Double,
+        importance: Double,
+        now: Long,
+    ): MemoryRecord? = locked {
+        inTransaction {
+            val existing = getMemory(memoryId) ?: return@inTransaction null
+            val merged = existing.copy(
+                sourceMessageIds = (existing.sourceMessageIds + sourceMessageIds).distinct(),
+                confidence = maxOf(existing.confidence, confidence),
+                importance = maxOf(existing.importance, importance),
+                version = existing.version + 1,
+                updatedAt = now,
+            )
+            updateMemory(merged)
+            merged
         }
     }
 
@@ -339,17 +397,25 @@ class SqliteMemoryDao(dbPath: String = ":memory:") : MemoryDao {
             val updated = connection.prepareStatement(
                 """UPDATE memories SET scope=?, scope_id=?, category=?, title=?, content=?, importance=?, confidence=?,
                    source_type=?, source_message_ids=?, status=?, version=?, supersedes_id=?, conflict_group=?,
-                   updated_at=? WHERE memory_id=?"""
+                   updated_at=?, dedup_key=? WHERE memory_id=?"""
             ).use { ps ->
                 ps.setString(1, memory.scope.name); ps.setString(2, memory.scopeId); ps.setString(3, memory.category.name)
                 ps.setString(4, memory.title); ps.setString(5, memory.content); ps.setDouble(6, memory.importance)
                 ps.setDouble(7, memory.confidence); ps.setString(8, memory.sourceType.name)
                 ps.setString(9, memory.sourceMessageIds.toJsonArray()); ps.setString(10, memory.status.name)
                 ps.setInt(11, memory.version); ps.setString(12, memory.supersedesId); ps.setString(13, memory.conflictGroup)
-                ps.setLong(14, memory.updatedAt); ps.setString(15, memory.memoryId)
+                ps.setLong(14, memory.updatedAt)
+                ps.setString(15, memory.dedupKey.ifBlank {
+                    dedupKeyOf(memory.scope, memory.scopeId, memory.category, memory.title, memory.content)
+                })
+                ps.setString(16, memory.memoryId)
                 ps.executeUpdate() > 0
             }
-            if (updated) indexMemory(memory)
+            if (updated) {
+                connection.prepareStatement("SELECT * FROM memories WHERE memory_id=?").use { ps ->
+                    ps.setString(1, memory.memoryId); ps.executeQuery().use { rs -> if (rs.next()) indexMemory(mapMemory(rs)) }
+                }
+            }
             updated
         }
     }
@@ -357,6 +423,17 @@ class SqliteMemoryDao(dbPath: String = ":memory:") : MemoryDao {
     override fun getMemory(memoryId: String): MemoryRecord? = locked {
         connection.prepareStatement("SELECT * FROM memories WHERE memory_id=?").use { ps ->
             ps.setString(1, memoryId); ps.executeQuery().use { rs -> if (rs.next()) mapMemory(rs) else null }
+        }
+    }
+
+    override fun findMemoryByDedupKey(dedupKey: String): MemoryRecord? {
+        if (dedupKey.isBlank()) return null
+        return locked {
+            connection.prepareStatement(
+                "SELECT * FROM memories WHERE dedup_key=? AND status != 'DELETED' ORDER BY updated_at DESC LIMIT 1"
+            ).use { ps ->
+                ps.setString(1, dedupKey); ps.executeQuery().use { rs -> if (rs.next()) mapMemory(rs) else null }
+            }
         }
     }
 
@@ -384,7 +461,8 @@ class SqliteMemoryDao(dbPath: String = ":memory:") : MemoryDao {
         sourceMessageIds = parseStringList(rs.getString("source_message_ids")),
         status = MemoryStatus.valueOf(rs.getString("status")), version = rs.getInt("version"),
         supersedesId = rs.getString("supersedes_id"), conflictGroup = rs.getString("conflict_group"),
-        sessionId = rs.getString("session_id"), createdAt = rs.getLong("created_at"), updatedAt = rs.getLong("updated_at"),
+        sessionId = rs.getString("session_id"), dedupKey = rs.getString("dedup_key") ?: "",
+        createdAt = rs.getLong("created_at"), updatedAt = rs.getLong("updated_at"),
     )
 
     override fun ftsSearch(scopedIds: Collection<String>, queryText: String): Map<String, Double> {
@@ -441,7 +519,7 @@ class SqliteMemoryDao(dbPath: String = ":memory:") : MemoryDao {
                 ps.setString(9, summary.generatorModel); ps.setLong(10, summary.createdAt)
                 ps.executeUpdate()
             }
-            val id = connection.prepareStatement("SELECT last_insert_rowid()").use { ps -> ps.executeQuery().use { rs -> rs.next(); rs.getLong(1) } }
+            val id = connection.createStatement().use { st -> st.executeQuery("SELECT last_insert_rowid()").use { rs -> rs.next(); rs.getLong(1) } }
             summary.copy(id = id, version = nextVersion, isActive = true)
         }
     }
@@ -507,22 +585,7 @@ class SqliteMemoryDao(dbPath: String = ":memory:") : MemoryDao {
         }
     }
 
-    private fun <T> inTransaction(block: () -> T): T {
-        val previous = connection.autoCommit
-        connection.autoCommit = false
-        try {
-            val result = block()
-            connection.commit()
-            return result
-        } catch (e: Throwable) {
-            connection.rollback()
-            throw e
-        } finally {
-            connection.autoCommit = previous
-        }
-    }
-
-    override fun <T> transaction(block: () -> T): T = locked { inTransaction(block) }
+    override fun <T> transaction(block: (MemoryDao) -> T): T = locked { inTransaction { block(this) } }
 
     override fun close() = locked { connection.close() }
 }

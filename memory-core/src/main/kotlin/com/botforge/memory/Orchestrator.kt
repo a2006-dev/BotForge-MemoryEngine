@@ -1,6 +1,7 @@
 package com.botforge.memory
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.util.UUID
 
@@ -103,94 +104,159 @@ object JsonArrayExtractor {
 }
 
 class MemoryOrchestrator(
-    private val dao: MemoryDao,
+    dao: MemoryDao,
     private val config: EngineConfig = EngineConfig(),
     private val summaryGenerator: SummaryGenerator? = null,
     private val memoryExtractor: MemoryExtractor? = null,
     private val conflictResolver: MemoryConflictResolver? = null,
     private val allowGlobalMemoryWrite: Boolean = false,
     private val clock: () -> Long = { System.currentTimeMillis() },
+    ioDispatcher: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.Default,
 ) : MemoryEngine {
-    private val tokenizer: TokenCounter = TokenizerRegistry.get(config.tokenizer)
+    private val rawDao: MemoryDao = dao
+    private val sdao = SuspendMemoryDao(dao, ioDispatcher)
+    private val ioDispatcherRef = ioDispatcher
+    private val tokenizer: TokenCounter = TokenizerRegistry.forModel(config.modelId, config.tokenizer)
     private val memoryManager = MemoryManager(dao, tokenizer)
-    private val compactionEngine = if (summaryGenerator != null) CompactionEngine(dao, summaryGenerator, tokenizer) else null
-    private val contextManager = ContextManager(dao, memoryManager, compactionEngine)
+    private val compactionEngine = if (summaryGenerator != null) CompactionEngine(sdao, summaryGenerator, tokenizer) else null
+    private val contextManager = ContextManager(sdao, memoryManager, compactionEngine, clock)
 
     override suspend fun appendMessage(session: SessionKey, message: MemoryMessage): MessageRecord {
         val now = clock()
-        dao.ensureSession(session, now)
-        return dao.insertMessage(session.stableId(), message)
+        return sdao.run { d -> d.ensureSession(session, now); d.insertMessage(session.stableId(), message) }
     }
 
-    override suspend fun buildContext(request: ContextRequest): ContextResult {
-        return contextManager.buildContext(request)
-    }
+    override suspend fun buildContext(request: ContextRequest): ContextResult = contextManager.buildContext(request)
 
-    override suspend fun retrieve(query: MemoryQuery): List<ScoredMemory> = memoryManager.retrieve(query)
+    override suspend fun retrieve(query: MemoryQuery): List<ScoredMemory> = sdao.run { memoryManager.retrieve(query) }
 
-    override suspend fun extractMemories(session: SessionKey, modelId: String): List<MemoryRecord> {
-        val extractor = memoryExtractor ?: return emptyList()
+    override suspend fun extractMemories(session: SessionKey, modelId: String): List<MemoryRecord> =
+        extractMemoriesDetailed(session, modelId).records
+
+    suspend fun extractMemoriesDetailed(session: SessionKey, modelId: String): ExtractionReport {
         val sessionId = session.stableId()
-
-        val watermark = dao.extractionWatermark(sessionId)
-        val messages = dao.messages(sessionId, watermark, 200)
-        if (messages.isEmpty()) return emptyList()
-        val existing = dao.memoriesInScope(sessionId, includeGlobal = false)
+        val extractor = memoryExtractor
+        val watermark = sdao.run { it.extractionWatermark(sessionId) }
+        if (extractor == null) return ExtractionReport(ExtractionStatus.EMPTY, emptyList(), 0, watermark)
+        val messages = sdao.run { it.messages(sessionId, watermark, 200) }
+        if (messages.isEmpty()) return ExtractionReport(ExtractionStatus.EMPTY, emptyList(), 0, watermark)
+        val existing = sdao.run { it.memoriesInScope(sessionId, includeGlobal = false) }
         val candidates = try {
             extractor.extract(ExtractionInput(session, messages, existing, modelId))
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Throwable) {
-            return emptyList()
+        } catch (e: Throwable) {
+            return ExtractionReport(
+                ExtractionStatus.RETRYABLE_FAILURE, emptyList(), 0, watermark,
+                "extractor error: ${e.javaClass.simpleName}",
+            )
         }
-
-        dao.setExtractionWatermark(sessionId, messages.last().id)
-        val written = ArrayList<MemoryRecord>()
-        for (c in candidates) {
-            try {
-                val rec = memoryManager.ingest(
-                    session, c, conflictResolver,
-                    allowGlobalWrite = allowGlobalMemoryWrite, now = clock(),
-                )
-                if (rec != null) written += rec
+        val lastId = messages.last().id
+        val decisions = HashMap<Int, ConflictDecision>()
+        for ((idx, c) in candidates.withIndex()) {
+            if (c.explicitCorrection) continue
+            val resolver = conflictResolver ?: continue
+            val target = sdao.run { memoryManager.findConflictTarget(session, c) } ?: continue
+            val decision = try {
+                resolver.resolve(target, c)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {
-
+                ConflictDecision.AMBIGUOUS
             }
+            decisions[idx] = decision
         }
-        return written
+        val now = clock()
+        var failed = 0
+        val written = ArrayList<MemoryRecord>()
+        try {
+            withContext(ioDispatcherRef) {
+                rawDao.transaction { txDao ->
+                    val tx = txDao
+                    val txManager = MemoryManager(tx, tokenizer)
+                    for ((idx, c) in candidates.withIndex()) {
+                        try {
+                            val rec = txManager.ingest(
+                                session, c, decisions[idx], allowGlobalMemoryWrite, now,
+                            )
+                            if (rec != null) written += rec
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            failed++
+                        }
+                    }
+                    if (failed > 0) throw ExtractionTransactionAbort("$failed candidate(s) failed")
+                    if (!tx.compareAndSetExtractionWatermark(sessionId, watermark, lastId)) {
+                        throw ExtractionTransactionAbort("watermark conflict")
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ExtractionTransactionAbort) {
+            return ExtractionReport(
+                ExtractionStatus.PARTIAL_FAILURE, emptyList(), failed.coerceAtLeast(1), watermark,
+                e.message + "; rolled back",
+            )
+        } catch (e: Throwable) {
+            return ExtractionReport(
+                ExtractionStatus.RETRYABLE_FAILURE, emptyList(), failed, watermark,
+                "storage error: ${e.javaClass.simpleName}",
+            )
+        }
+        return ExtractionReport(
+            if (written.isEmpty()) ExtractionStatus.EMPTY else ExtractionStatus.EXTRACTED,
+            written, 0, lastId,
+        )
     }
 
     override suspend fun compactContext(session: SessionKey): CompactionResult {
         val engine = compactionEngine ?: return CompactionResult(
             CompactionStatus.FAILED, session, null, null, 0, 0, 0, "no SummaryGenerator configured",
         )
-        return engine.compact(session, config.keepRecentMessages, config.modelId, clock())
+        val targetTokens = (config.modelContextWindow * config.targetUsageAfterCompact).toInt().coerceAtLeast(0)
+        return engine.compact(
+            session,
+            CompactionParams(
+                keepRecentMessagesCap = config.keepRecentMessages,
+                targetHistoryTokens = targetTokens,
+                modelId = config.modelId,
+                now = clock(),
+            ),
+        )
     }
 
-    override suspend fun updateMemory(record: MemoryRecord): MemoryRecord = memoryManager.update(record, clock())
+    override suspend fun updateMemory(record: MemoryRecord): MemoryRecord =
+        sdao.run { memoryManager.update(record, clock()) }
 
-    override suspend fun deleteMemory(memoryId: String): Boolean = memoryManager.delete(memoryId, clock())
+    override suspend fun deleteMemory(memoryId: String): Boolean =
+        sdao.run { memoryManager.delete(memoryId, clock()) }
 
     override suspend fun updateTaskContext(session: SessionKey, context: TaskContextRecord): TaskContextRecord {
         val normalized = context.copy(sessionId = session.stableId(), updatedAt = clock())
-        return dao.upsertTaskContext(normalized)
+        return sdao.run { it.upsertTaskContext(normalized) }
     }
 
-    override suspend fun getTaskContext(session: SessionKey): TaskContextRecord? = dao.taskContext(session.stableId())
+    override suspend fun getTaskContext(session: SessionKey): TaskContextRecord? =
+        sdao.run { it.taskContext(session.stableId()) }
 
     override suspend fun getMessages(session: SessionKey, afterId: Long, limit: Int): List<MessageRecord> =
-        dao.messages(session.stableId(), afterId, limit)
+        sdao.run { it.messages(session.stableId(), afterId, limit) }
 
     override suspend fun getMemories(session: SessionKey, includeGlobal: Boolean): List<MemoryRecord> =
-        memoryManager.list(session, includeGlobal)
+        sdao.run { memoryManager.list(session, includeGlobal) }
 
     override suspend fun getSummaryHistory(session: SessionKey): List<SessionSummaryRecord> =
-        dao.summaryHistory(session.stableId())
+        sdao.run { it.summaryHistory(session.stableId()) }
 
-    override suspend fun close() = dao.close()
+    suspend fun extractionWatermark(session: SessionKey): Long =
+        sdao.run { it.extractionWatermark(session.stableId()) }
+
+    override suspend fun close() = sdao.run { it.close() }
 }
+
+class ExtractionTransactionAbort(message: String) : RuntimeException(message)
 
 class PromptConflictResolver(
     private val invoker: ModelInvoker,

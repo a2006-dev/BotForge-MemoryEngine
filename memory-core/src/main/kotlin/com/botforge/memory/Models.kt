@@ -96,6 +96,7 @@ data class MemoryRecord(
     val supersedesId: String? = null,
     val conflictGroup: String? = null,
     val sessionId: String,
+    val dedupKey: String = "",
     val createdAt: Long,
     val updatedAt: Long,
 )
@@ -168,6 +169,10 @@ data class ContextRequest(
     val longTermMemoryLimit: Int = 6,
     val agentId: String? = null,
     val modelId: String = "default",
+    val tokenBudget: Int = modelContextWindow,
+    val persistCurrentUserMessage: Boolean = false,
+    val currentUserMessageId: String? = null,
+    val excludeMessageIds: Set<String> = emptySet(),
 ) {
     init {
         require(modelContextWindow > 0) { "modelContextWindow must be positive" }
@@ -195,6 +200,13 @@ data class TokenBudget(
 
     val usableContextBudget: Int
         get() = (contextWindow - reservedOutputTokens).coerceAtLeast(0)
+
+    val fixedOverheadTokens: Int
+        get() = systemPromptTokens + toolDefinitionTokens + longTermMemoryTokens + taskContextTokens +
+            currentUserTokens + reservedOutputTokens
+
+    fun historyBudgetFor(fractionOfWindow: Double): Int =
+        (contextWindow * fractionOfWindow).toInt() - fixedOverheadTokens
 }
 
 enum class ContextBlockType { SYSTEM_PROMPT, SUMMARY, TASK_CONTEXT, LONG_TERM_MEMORY, RECENT_MESSAGES, CURRENT_USER_MESSAGE }
@@ -218,6 +230,7 @@ data class ContextResult(
     val compactionTriggered: Boolean,
     val injectedMemoryIds: List<String>,
     val tokenizer: String,
+    val currentUserMessageInjectedOnce: Boolean = true,
 )
 
 enum class CompactionStatus { COMPACTED, SKIPPED, FAILED }
@@ -261,6 +274,18 @@ data class MemoryCandidate(
     val explicitCorrection: Boolean = false,
     val confidence: Double? = null,
 )
+
+enum class ExtractionStatus { EMPTY, EXTRACTED, PARTIAL_FAILURE, RETRYABLE_FAILURE }
+
+data class ExtractionReport(
+    val status: ExtractionStatus,
+    val records: List<MemoryRecord>,
+    val failedCandidates: Int,
+    val watermark: Long,
+    val error: String? = null,
+) {
+    val succeeded: Boolean get() = status == ExtractionStatus.EXTRACTED || status == ExtractionStatus.EMPTY
+}
 
 const val GLOBAL_SCOPE_ID = "global"
 
