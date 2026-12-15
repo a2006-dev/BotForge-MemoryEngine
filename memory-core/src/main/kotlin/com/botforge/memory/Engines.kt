@@ -319,6 +319,7 @@ data class CompactionParams(
     val modelId: String,
     val now: Long = System.currentTimeMillis(),
     val tokenizer: TokenCounter? = null,
+    val excludeMessageIds: Set<String> = emptySet(),
 )
 
 class CompactionEngine(
@@ -359,32 +360,36 @@ class CompactionEngine(
             val covered = active?.coveredUntilMessageId ?: 0L
             val pending = dao.run { it.messagesUpTo(sessionId, covered, lastId, maxMessagesPerPass) }
             if (pending.isEmpty()) break
+            val firstExcludedId = pending.firstOrNull { it.messageId in params.excludeMessageIds }?.id
+            val compactable = if (firstExcludedId == null) pending
+            else pending.filter { it.id < firstExcludedId && it.messageId !in params.excludeMessageIds }
+            if (compactable.isEmpty()) break
             val keepBudget = if (target <= 0) 0 else (target - (target * SUMMARY_RESERVE_FRACTION).toInt().coerceAtLeast(1)).coerceAtLeast(0)
             val kept = ArrayList<MessageRecord>()
             var keptTokens = 0
             val keepAffordable = keepBudget > 0
-            for (m in pending.asReversed()) {
+            for (m in compactable.asReversed()) {
                 if (!keepAffordable || kept.size >= keepCap) break
                 val t = tokenizer.count(formatMessageForPrompt(m))
                 if (keptTokens + t > keepBudget) break
                 kept.add(0, m)
                 keptTokens += t
             }
-            if (kept.size >= pending.size) {
-                if (attempt == 1 && kept.size == pending.size) {
+            if (kept.size >= compactable.size) {
+                if (attempt == 1 && kept.size == compactable.size) {
                     return CompactionResult(CompactionStatus.SKIPPED, session, active?.version, null, covered, 0, 0)
                 }
                 break
             }
-            val compactCount = pending.size - kept.size
-            val toCompact = pending.subList(0, compactCount)
+            val compactCount = compactable.size - kept.size
+            val toCompact = compactable.subList(0, compactCount)
             val untilId = toCompact.last().id
             if (untilId <= covered) {
                 if (attempt == 1) return CompactionResult(CompactionStatus.SKIPPED, session, active?.version, null, covered, 0, 0)
                 break
             }
             val beforeTokens = (active?.let { tokenizer.count(it.renderedText) } ?: 0) +
-                pending.sumOf { tokenizer.count(formatMessageForPrompt(it)) }
+                compactable.sumOf { tokenizer.count(formatMessageForPrompt(it)) }
             val task = dao.run { it.taskContext(sessionId) } ?: TaskContextRecord(sessionId)
             val input = SummaryInput(
                 session = session, previousSummary = active?.summary, previousCoveredUntil = covered,
@@ -579,6 +584,7 @@ class ContextManager(
                     modelId = request.modelId,
                     now = clock(),
                     tokenizer = tokenizer,
+                    excludeMessageIds = excludeIds,
                 ),
             )
             if (result.succeeded) {
