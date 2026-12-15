@@ -347,6 +347,8 @@ class CompactionEngine(
         if (lastId <= initialCovered) {
             return CompactionResult(CompactionStatus.SKIPPED, session, active?.version, null, initialCovered, 0, 0)
         }
+        val target = params.targetHistoryTokens.coerceAtLeast(0)
+        val keepCap = params.keepRecentMessagesCap.coerceAtLeast(0)
         var lastResult: CompactionResult? = null
         var attempt = 0
         while (attempt < maxAttempts) {
@@ -354,22 +356,20 @@ class CompactionEngine(
             val covered = active?.coveredUntilMessageId ?: 0L
             val pending = dao.run { it.messagesUpTo(sessionId, covered, lastId, maxMessagesPerPass) }
             if (pending.isEmpty()) break
-            val beforeTokens = (active?.tokenEstimate ?: 0) + pending.sumOf { tokenizer.count(formatMessageForPrompt(it)) }
-            val keepCap = params.keepRecentMessagesCap.coerceAtLeast(0)
-            val summaryReserve = (params.targetHistoryTokens * SUMMARY_RESERVE_FRACTION).toInt().coerceAtLeast(1)
-            val keepBudget = (params.targetHistoryTokens - summaryReserve).coerceAtLeast(0)
+            val keepBudget = if (target <= 0) 0 else (target - (target * SUMMARY_RESERVE_FRACTION).toInt().coerceAtLeast(1)).coerceAtLeast(0)
             val kept = ArrayList<MessageRecord>()
             var keptTokens = 0
+            val keepAffordable = keepBudget > 0
             for (m in pending.asReversed()) {
-                if (kept.size >= keepCap) break
+                if (!keepAffordable || kept.size >= keepCap) break
                 val t = tokenizer.count(formatMessageForPrompt(m))
                 if (keptTokens + t > keepBudget) break
                 kept.add(0, m)
                 keptTokens += t
             }
             if (kept.size >= pending.size) {
-                if (attempt == 1) {
-                    return CompactionResult(CompactionStatus.SKIPPED, session, active?.version, null, covered, beforeTokens, beforeTokens)
+                if (attempt == 1 && kept.size == pending.size) {
+                    return CompactionResult(CompactionStatus.SKIPPED, session, active?.version, null, covered, 0, 0)
                 }
                 break
             }
@@ -377,8 +377,11 @@ class CompactionEngine(
             val toCompact = pending.subList(0, compactCount)
             val untilId = toCompact.last().id
             if (untilId <= covered) {
-                return CompactionResult(CompactionStatus.SKIPPED, session, active?.version, null, covered, beforeTokens, beforeTokens)
+                if (attempt == 1) return CompactionResult(CompactionStatus.SKIPPED, session, active?.version, null, covered, 0, 0)
+                break
             }
+            val beforeTokens = (active?.let { tokenizer.count(it.renderedText) } ?: 0) +
+                pending.sumOf { tokenizer.count(formatMessageForPrompt(it)) }
             val task = dao.run { it.taskContext(sessionId) } ?: TaskContextRecord(sessionId)
             val input = SummaryInput(
                 session = session, previousSummary = active?.summary, previousCoveredUntil = covered,
@@ -396,14 +399,18 @@ class CompactionEngine(
                 ?: return fail(session, active, covered, beforeTokens, "invalid structured summary JSON")
             if (parsed.isEmpty()) return fail(session, active, covered, beforeTokens, "summary content is empty")
 
-            val allowedSummaryTokens = params.targetHistoryTokens - keptTokens
-            val finalSummary = if (allowedSummaryTokens > 0) {
-                SummaryTrimmer.trim(parsed, allowedSummaryTokens, tokenizer)
-            } else parsed
+            val allowedSummaryTokens = (target - keptTokens).coerceAtLeast(0)
+            val finalSummary = SummaryTrimmer.trim(parsed, allowedSummaryTokens, tokenizer)
             val rendered = StructuredSummaryJson.render(finalSummary)
             val tokenEstimate = tokenizer.count(rendered)
             if (tokenEstimate <= 0 || rendered.isBlank()) {
                 return fail(session, active, covered, beforeTokens, "empty rendered summary")
+            }
+            if (tokenEstimate + keptTokens > target) {
+                return fail(
+                    session, active, covered, beforeTokens,
+                    "compaction target not met: summary $tokenEstimate + kept $keptTokens > target $target",
+                )
             }
             val saved = try {
                 dao.run { tx ->
@@ -427,12 +434,10 @@ class CompactionEngine(
             val afterTokens = tokenEstimate + keptTokens
             lastResult = CompactionResult(
                 CompactionStatus.COMPACTED, session, active?.version, saved.version, untilId,
-                beforeTokens, afterTokens, null,
+                beforeTokens, afterTokens, null, target,
             )
             active = saved
-            if (afterTokens <= params.targetHistoryTokens || params.targetHistoryTokens <= 0) {
-                return lastResult
-            }
+            if (afterTokens <= target) return lastResult
         }
         return lastResult ?: CompactionResult(
             CompactionStatus.SKIPPED, session, active?.version, null, active?.coveredUntilMessageId ?: initialCovered, 0, 0,
@@ -449,37 +454,20 @@ class ContextManager(
     private val compactionEngine: CompactionEngine? = null,
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
+    private companion object {
+        const val TASK_CONTEXT_SHARE = 0.20
+        const val MEMORY_SHARE = 0.25
+    }
+
     suspend fun buildContext(request: ContextRequest): ContextResult {
         val sessionId = request.session.stableId()
         val tokenizer = TokenizerRegistry.counterFor(request.modelId, request.tokenizer)
-        val reservedOut = request.maxOutputTokens.coerceIn(0, request.modelContextWindow / 2)
+        val window = request.effectiveContextWindow
+        val reservedOut = request.maxOutputTokens.coerceIn(0, window / 2)
+        val usable = (window - reservedOut).coerceAtLeast(0)
         val systemTokens = tokenizer.count(request.systemPrompt)
         val toolTokens = request.toolDefinitions.sumOf { tokenizer.count(it) }
         val currentTokens = tokenizer.count(request.currentUserMessage)
-        val taskCtx = dao.run { it.taskContext(sessionId) }
-        val taskText = PromptRender.renderTaskContext(taskCtx)
-        val taskTokens = if (taskText.isEmpty()) 0 else tokenizer.count(taskText)
-
-        val limit = request.longTermMemoryLimit.coerceAtLeast(0)
-        val keywordHits = dao.run { memoryManager.retrieve(
-            MemoryQuery(
-                session = request.session, text = request.currentUserMessage,
-                includeGlobal = request.includeGlobalMemory, limit = limit,
-            )
-        ) }.map { it.record }.filter { it.status == MemoryStatus.ACTIVE }
-        val memories = if (keywordHits.isNotEmpty()) keywordHits.take(limit) else dao.run { memoryManager.retrieve(
-            MemoryQuery(session = request.session, text = "", includeGlobal = request.includeGlobalMemory, limit = limit)
-        ) }.map { it.record }.filter { it.status == MemoryStatus.ACTIVE }.take(limit)
-        val memoryText = memoryManager.renderForPrompt(memories)
-        val memoryTokens = tokenizer.count(memoryText)
-
-        val budget = TokenBudget(
-            contextWindow = request.modelContextWindow, systemPromptTokens = systemTokens,
-            toolDefinitionTokens = toolTokens, longTermMemoryTokens = memoryTokens,
-            taskContextTokens = taskTokens, currentUserTokens = currentTokens, reservedOutputTokens = reservedOut,
-        )
-        val availableHistory = budget.availableHistoryTokens
-        val usableBudget = availableHistory.coerceAtLeast(1)
 
         val excludeIds = request.excludeMessageIds.toMutableSet()
         if (request.currentUserMessageId != null) excludeIds += request.currentUserMessageId
@@ -499,17 +487,78 @@ class ContextManager(
             excludeIds += mid
         }
 
+        val coreTokens = systemTokens + toolTokens + currentTokens
+        if (coreTokens > usable) {
+            val budget = TokenBudget(
+                contextWindow = window, systemPromptTokens = systemTokens, toolDefinitionTokens = toolTokens,
+                longTermMemoryTokens = 0, taskContextTokens = 0, currentUserTokens = currentTokens,
+                reservedOutputTokens = reservedOut,
+            )
+            return budgetInsufficient(request, budget, systemTokens, coreTokens - usable, tokenizer)
+        }
+
+        val taskCtx = dao.run { it.taskContext(sessionId) }
+        val rawTaskText = PromptRender.renderTaskContext(taskCtx)
+        val taskLines = if (rawTaskText.isEmpty()) emptyList() else rawTaskText.split("\n")
+        val taskCap = minOf((usable * TASK_CONTEXT_SHARE).toInt(), usable - coreTokens).coerceAtLeast(0)
+        var taskText = if (taskLines.isEmpty()) "" else fitLines(taskLines, taskCap, tokenizer)
+        var trimmedTask = taskText != rawTaskText
+
+        val limit = request.longTermMemoryLimit.coerceAtLeast(0)
+        val hits = dao.run { memoryManager.retrieve(
+            MemoryQuery(
+                session = request.session, text = request.currentUserMessage,
+                includeGlobal = request.includeGlobalMemory, limit = limit,
+            )
+        ) }.map { it.record }.filter { it.status == MemoryStatus.ACTIVE }
+        val candidates = if (hits.isNotEmpty()) hits.take(limit) else dao.run { memoryManager.retrieve(
+            MemoryQuery(session = request.session, text = "", includeGlobal = request.includeGlobalMemory, limit = limit)
+        ) }.map { it.record }.filter { it.status == MemoryStatus.ACTIVE }.take(limit)
+        val memoryLines = candidates.map { m -> m to memoryManager.renderForPrompt(listOf(m)) }
+        val taskTokensNow = if (taskText.isEmpty()) 0 else tokenizer.count(taskText)
+        val memoryCap = minOf((usable * MEMORY_SHARE).toInt(), usable - coreTokens - taskTokensNow).coerceAtLeast(0)
+        val keptMemory = ArrayList<Pair<MemoryRecord, String>>()
+        var usedMemory = 0
+        for ((m, line) in memoryLines) {
+            val t = tokenizer.count(line) + 1
+            if (usedMemory + t > memoryCap) break
+            keptMemory += m to line
+            usedMemory += t
+        }
+        var memoryText = keptMemory.joinToString("\n") { it.second }
+        var trimmedMemory = keptMemory.size < memoryLines.size
+        if (keptMemory.isEmpty() && memoryLines.isNotEmpty() && memoryCap > 0) {
+            val truncated = truncateToTokens(memoryLines.first().second, memoryCap, tokenizer)
+            if (truncated.isNotEmpty()) memoryText = truncated
+            trimmedMemory = true
+        }
+        var memoryIds = when {
+            memoryText.isEmpty() -> emptyList()
+            keptMemory.isNotEmpty() -> keptMemory.map { it.first.memoryId }
+            else -> listOf(memoryLines.first().first.memoryId)
+        }
+
+        val budget = TokenBudget(
+            contextWindow = window, systemPromptTokens = systemTokens,
+            toolDefinitionTokens = toolTokens, longTermMemoryTokens = tokenizer.count(memoryText),
+            taskContextTokens = taskTokensNow, currentUserTokens = currentTokens,
+            reservedOutputTokens = reservedOut,
+        )
+        val availableHistory = budget.availableHistoryTokens
+
         var activeSummary = dao.run { it.activeSummary(sessionId) }
         var recent = loadRecent(sessionId, activeSummary, excludeIds, request)
-        var historyTokens = (activeSummary?.tokenEstimate ?: 0) + recent.sumOf { tokenizer.count(formatMessageForPrompt(it)) }
-        var usage = historyTokens.toDouble() / usableBudget
+        var historyTokens = (activeSummary?.let { tokenizer.count(it.renderedText) } ?: 0) +
+            recent.sumOf { tokenizer.count(formatMessageForPrompt(it)) }
         var compactionTriggered = false
+        var compactionApplied = false
 
         if (request.autoCompact && compactionEngine != null &&
-            (usage > request.compactThreshold || historyTokens > availableHistory)
+            (historyTokens > availableHistory ||
+                (availableHistory > 0 && historyTokens.toDouble() / availableHistory > request.compactThreshold))
         ) {
             compactionTriggered = true
-            val targetHistory = (availableHistory * request.targetUsageAfterCompact).toInt()
+            val targetHistory = (availableHistory * request.targetUsageAfterCompact).toInt().coerceIn(0, availableHistory)
             val result = compactionEngine.compact(
                 session = request.session,
                 params = CompactionParams(
@@ -520,62 +569,214 @@ class ContextManager(
                 ),
             )
             if (result.succeeded) {
+                compactionApplied = true
                 activeSummary = dao.run { it.activeSummary(sessionId) }
                 recent = loadRecent(sessionId, activeSummary, excludeIds, request)
-                historyTokens = (activeSummary?.tokenEstimate ?: 0) + recent.sumOf { tokenizer.count(formatMessageForPrompt(it)) }
-                usage = historyTokens.toDouble() / usableBudget
             }
         }
 
-        val blocks = ArrayList<ContextBlock>()
-        if (request.systemPrompt.isNotBlank()) blocks += ContextBlock(ContextBlockType.SYSTEM_PROMPT, request.systemPrompt, systemTokens)
-        if (taskText.isNotEmpty()) blocks += ContextBlock(ContextBlockType.TASK_CONTEXT, taskText, taskTokens, listOf("task:$sessionId"))
-        if (memoryText.isNotEmpty()) blocks += ContextBlock(ContextBlockType.LONG_TERM_MEMORY, memoryText, memoryTokens, memories.map { it.memoryId })
-        var remaining = availableHistory.coerceAtLeast(0)
-        if (activeSummary != null) {
-            blocks += ContextBlock(
-                ContextBlockType.SUMMARY, activeSummary.renderedText, activeSummary.tokenEstimate,
-                listOf("summary:$sessionId:v${activeSummary.version}"),
-            )
-            remaining -= activeSummary.tokenEstimate
+        var summaryText = activeSummary?.renderedText ?: ""
+        var summaryTokens = if (summaryText.isEmpty()) 0 else tokenizer.count(summaryText)
+        if (summaryTokens > availableHistory) {
+            summaryText = ""
         }
-
-        val chosen = ArrayList<MessageRecord>()
-        var used = 0
+        var chosen = ArrayList<MessageRecord>()
+        var remaining = (availableHistory - (if (summaryText.isEmpty()) 0 else summaryTokens)).coerceAtLeast(0)
         for (m in recent.asReversed()) {
             val t = tokenizer.count(formatMessageForPrompt(m))
             if (t <= remaining) {
-                chosen += m
+                chosen.add(0, m)
                 remaining -= t
-                used += t
             } else break
         }
-        chosen.reverse()
-        val recentTokens = used
-        if (chosen.isNotEmpty()) {
-            blocks += ContextBlock(
-                ContextBlockType.RECENT_MESSAGES,
-                chosen.joinToString("\n") { formatMessageForPrompt(it) }, recentTokens, chosen.map { it.messageId },
+
+        var blocks = assembleBlocks(request, sessionId, systemTokens, taskText, memoryText, memoryIds, summaryText, activeSummary, chosen, tokenizer)
+        var rendered = buildRenderedPrompt(request, blocks)
+        var estimated = tokenizer.count(rendered)
+
+        while (estimated > usable && chosen.isNotEmpty()) {
+            chosen = ArrayList(chosen.drop(1))
+            blocks = assembleBlocks(request, sessionId, systemTokens, taskText, memoryText, memoryIds, summaryText, activeSummary, chosen, tokenizer)
+            rendered = buildRenderedPrompt(request, blocks)
+            estimated = tokenizer.count(rendered)
+        }
+
+        if (estimated > usable && summaryTokens > 0) {
+            summaryTokens = 0
+            summaryText = ""
+            blocks = assembleBlocks(request, sessionId, systemTokens, taskText, memoryText, memoryIds, "", activeSummary, chosen, tokenizer)
+            rendered = buildRenderedPrompt(request, blocks)
+            estimated = tokenizer.count(rendered)
+        }
+
+        while (estimated > usable && memoryText.isNotEmpty()) {
+            val excess = estimated - usable
+            val currentTokensCount = tokenizer.count(memoryText)
+            val keep = (currentTokensCount - excess - 2).coerceAtLeast(0)
+            val smaller = if (keep <= 0) "" else truncateToTokens(memoryText, keep, tokenizer)
+            if (smaller == memoryText) break
+            memoryText = smaller
+            memoryIds = memoryIds.filter { id ->
+                memoryLines.any { it.first.memoryId == id && memoryText.contains(it.second) }
+            }
+            if (memoryText.isEmpty()) memoryIds = emptyList()
+            trimmedMemory = true
+            blocks = assembleBlocks(request, sessionId, systemTokens, taskText, memoryText, memoryIds, summaryText, activeSummary, chosen, tokenizer)
+            rendered = buildRenderedPrompt(request, blocks)
+            estimated = tokenizer.count(rendered)
+        }
+
+        while (estimated > usable && taskText.isNotEmpty()) {
+            val excess = estimated - usable
+            val currentTaskTokens = tokenizer.count(taskText)
+            val keep = (currentTaskTokens - excess - 2).coerceAtLeast(0)
+            val smaller = if (keep <= 0) "" else truncateToTokens(taskText, keep, tokenizer)
+            if (smaller == taskText) break
+            taskText = smaller
+            trimmedTask = true
+            blocks = assembleBlocks(request, sessionId, systemTokens, taskText, memoryText, memoryIds, summaryText, activeSummary, chosen, tokenizer)
+            rendered = buildRenderedPrompt(request, blocks)
+            estimated = tokenizer.count(rendered)
+        }
+
+        if (estimated > usable) {
+            val finalBudget = TokenBudget(
+                contextWindow = window, systemPromptTokens = systemTokens,
+                toolDefinitionTokens = toolTokens, longTermMemoryTokens = 0,
+                taskContextTokens = 0, currentUserTokens = currentTokens, reservedOutputTokens = reservedOut,
+            )
+            return budgetInsufficient(
+                request, finalBudget, systemTokens, estimated - usable, tokenizer,
+                compactionTriggered = compactionTriggered, compactionApplied = compactionApplied,
             )
         }
-        blocks += ContextBlock(ContextBlockType.CURRENT_USER_MESSAGE, request.currentUserMessage, currentTokens)
 
-        val summaryTokens = activeSummary?.tokenEstimate ?: 0
-        val finalTokens = systemTokens + toolTokens + memoryTokens + taskTokens + currentTokens + summaryTokens + recentTokens
-        val finalUsage = finalTokens.toDouble() / usableBudget
-        val rendered = blocks.joinToString("\n\n") { "[${it.type.name}]\n${it.text}" }
+        val trimmed = trimmedMemory || trimmedTask || chosen.size < recent.size ||
+            (activeSummary != null && summaryText.isEmpty())
+        val finalUsage = estimated.toDouble() / usable.coerceAtLeast(1)
         val recentIds = chosen.map { it.messageId }.toSet()
         val currentIdInRecent = request.currentUserMessageId != null && request.currentUserMessageId in recentIds
         val currentBlocks = blocks.count { it.type == ContextBlockType.CURRENT_USER_MESSAGE }
+        val finalBudget = TokenBudget(
+            contextWindow = window, systemPromptTokens = systemTokens, toolDefinitionTokens = toolTokens,
+            longTermMemoryTokens = tokenizer.count(memoryText), taskContextTokens = tokenizer.count(taskText),
+            currentUserTokens = currentTokens, reservedOutputTokens = reservedOut,
+        )
 
         return ContextResult(
             session = request.session, blocks = blocks, renderedPrompt = rendered,
-            estimatedRequestTokens = finalTokens, budget = budget, contextUsage = finalUsage,
+            estimatedRequestTokens = estimated, budget = finalBudget, contextUsage = finalUsage,
             activeSummaryVersion = activeSummary?.version,
             coveredUntilMessageId = activeSummary?.coveredUntilMessageId ?: 0L,
-            compactionTriggered = compactionTriggered, injectedMemoryIds = memories.map { it.memoryId },
+            compactionTriggered = compactionTriggered, injectedMemoryIds = memoryIds,
             tokenizer = tokenizer.name, currentUserMessageInjectedOnce = currentBlocks == 1 && !currentIdInRecent,
+            status = if (trimmed) ContextStatus.TRIMMED else ContextStatus.OK,
+            compactionApplied = compactionApplied, budgetExceededByTokens = 0,
         )
+    }
+
+    private fun assembleBlocks(
+        request: ContextRequest,
+        sessionId: String,
+        systemTokens: Int,
+        taskText: String,
+        memoryText: String,
+        memoryIds: List<String>,
+        summaryText: String,
+        activeSummary: SessionSummaryRecord?,
+        chosen: List<MessageRecord>,
+        tokenizer: TokenCounter,
+    ): List<ContextBlock> {
+        val blocks = ArrayList<ContextBlock>()
+        if (request.systemPrompt.isNotBlank()) {
+            blocks += ContextBlock(ContextBlockType.SYSTEM_PROMPT, request.systemPrompt, systemTokens, listOf("system"))
+        }
+        if (taskText.isNotEmpty()) {
+            blocks += ContextBlock(ContextBlockType.TASK_CONTEXT, taskText, tokenizer.count(taskText), listOf("task:$sessionId"))
+        }
+        if (memoryText.isNotEmpty()) {
+            blocks += ContextBlock(ContextBlockType.LONG_TERM_MEMORY, memoryText, tokenizer.count(memoryText), memoryIds)
+        }
+        if (activeSummary != null && summaryText.isNotEmpty()) {
+            blocks += ContextBlock(
+                ContextBlockType.SUMMARY, summaryText, tokenizer.count(summaryText),
+                listOf("summary:$sessionId:v${activeSummary.version}"),
+            )
+        }
+        if (chosen.isNotEmpty()) {
+            val text = chosen.joinToString("\n") { formatMessageForPrompt(it) }
+            blocks += ContextBlock(ContextBlockType.RECENT_MESSAGES, text, tokenizer.count(text), chosen.map { it.messageId })
+        }
+        blocks += ContextBlock(ContextBlockType.CURRENT_USER_MESSAGE, request.currentUserMessage, tokenizer.count(request.currentUserMessage))
+        return blocks
+    }
+
+    private fun budgetInsufficient(
+        request: ContextRequest,
+        budget: TokenBudget,
+        systemTokens: Int,
+        exceeded: Int,
+        tokenizer: TokenCounter,
+        compactionTriggered: Boolean = false,
+        compactionApplied: Boolean = false,
+    ): ContextResult {
+        val blocks = ArrayList<ContextBlock>()
+        if (request.systemPrompt.isNotBlank()) {
+            blocks += ContextBlock(ContextBlockType.SYSTEM_PROMPT, request.systemPrompt, systemTokens, listOf("system"))
+        }
+        blocks += ContextBlock(
+            ContextBlockType.CURRENT_USER_MESSAGE, request.currentUserMessage, tokenizer.count(request.currentUserMessage),
+        )
+        val rendered = blocks.joinToString("\n\n") { "[${it.type.name}]\n${it.text}" }
+        val reported = tokenizer.count(rendered)
+        val usable = (budget.contextWindow - budget.reservedOutputTokens).coerceAtLeast(1)
+        return ContextResult(
+            session = request.session, blocks = blocks, renderedPrompt = rendered,
+            estimatedRequestTokens = reported, budget = budget,
+            contextUsage = reported.toDouble() / usable,
+            activeSummaryVersion = null, coveredUntilMessageId = 0L,
+            compactionTriggered = compactionTriggered, injectedMemoryIds = emptyList(),
+            tokenizer = tokenizer.name, currentUserMessageInjectedOnce = true,
+            status = ContextStatus.BUDGET_INSUFFICIENT, compactionApplied = compactionApplied,
+            budgetExceededByTokens = maxOf(exceeded, reported - budget.contextWindow, 0),
+        )
+    }
+
+    private fun buildRenderedPrompt(request: ContextRequest, blocks: List<ContextBlock>): String {
+        val sb = StringBuilder()
+        if (request.toolDefinitions.isNotEmpty()) {
+            sb.append("[TOOL_DEFINITIONS]\n")
+            sb.append(request.toolDefinitions.joinToString("\n"))
+            sb.append("\n\n")
+        }
+        sb.append(blocks.joinToString("\n\n") { "[${it.type.name}]\n${it.text}" })
+        return sb.toString()
+    }
+
+    private fun fitLines(lines: List<String>, maxTokens: Int, tokenizer: TokenCounter): String {
+        if (lines.isEmpty() || maxTokens <= 0) return ""
+        val kept = ArrayList<String>()
+        var used = 0
+        for (line in lines) {
+            val t = tokenizer.count(line) + 1
+            if (used + t > maxTokens) break
+            kept.add(line)
+            used += t
+        }
+        if (kept.isEmpty()) return truncateToTokens(lines.first(), maxTokens, tokenizer)
+        return kept.joinToString("\n")
+    }
+
+    private fun truncateToTokens(text: String, maxTokens: Int, tokenizer: TokenCounter): String {
+        if (maxTokens <= 0) return ""
+        if (tokenizer.count(text) <= maxTokens) return text
+        var lo = 0
+        var hi = text.length
+        while (lo < hi) {
+            val mid = (lo + hi + 1) / 2
+            if (tokenizer.count(text.substring(0, mid)) <= maxTokens) lo = mid else hi = mid - 1
+        }
+        return if (lo <= 0) "" else text.substring(0, lo)
     }
 
     private fun stableCurrentMessageId(sessionId: String, content: String): String =

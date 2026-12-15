@@ -167,7 +167,7 @@ class AndroidMemoryDaoTest {
 
         var migrated: Pair<Int, Int>? = null
         val migratedDao = AndroidMemoryDao(context, dbName) { from, to -> migrated = from to to }
-        assertEquals(1 to 2, migrated)
+        assertEquals(1 to 3, migrated)
         val old = migratedDao.getMemory("old1")
         assertNotNull(old)
         assertTrue(old!!.dedupKey.isNotBlank())
@@ -195,5 +195,140 @@ class AndroidMemoryDaoTest {
         assertEquals(4, engine.getMessages(s).size)
         val ctx = engine.buildContext(ContextRequest(session = s, currentUserMessage = "继续", modelContextWindow = 8192, maxOutputTokens = 256, keepRecentMessages = 1, modelId = "m"))
         assertEquals("安卓摘要", ctx.blocks.first { it.type == ContextBlockType.SUMMARY }.text.substringAfter("conversation_summary: ").substringBefore("\n"))
+    }
+    @Test
+    fun freshInstallEnforcesDedupUniqueIndex() {
+        val s = session("dedup")
+        dao.ensureSession(s, 1L)
+        val inserted = dao.insertMemory(
+            MemoryRecord(
+                "d1", MemoryScope.SESSION, s.stableId(), MemoryCategory.FACT, "城市", "上海", 0.8, 0.9,
+                SourceType.EXPLICIT_USER, listOf("m1"), MemoryStatus.ACTIVE, 1, null, null, s.stableId(), "", 1L, 1L,
+            )
+        )
+        assertEquals("d1", inserted.memoryId)
+        val duplicate = dao.insertMemory(
+            MemoryRecord(
+                "d2", MemoryScope.SESSION, s.stableId(), MemoryCategory.FACT, "城市", "上海", 0.8, 0.9,
+                SourceType.EXPLICIT_USER, listOf("m2"), MemoryStatus.ACTIVE, 1, null, null, s.stableId(), "", 2L, 2L,
+            )
+        )
+        assertEquals("d1", duplicate.memoryId)
+        assertEquals(1, dao.memoriesInScope(s.stableId(), false).size)
+
+        val raw = context.openOrCreateDatabase("test_memory.db", Context.MODE_PRIVATE, null)
+        var hasUniqueIndex = false
+        raw.rawQuery("SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='memories'", null).use { c ->
+            while (c.moveToNext()) {
+                if (c.getString(0) == "idx_memories_dedup_live") {
+                    hasUniqueIndex = true
+                    assertTrue(c.getString(1).contains("UNIQUE", ignoreCase = true), "去重索引必须是唯一索引: ${c.getString(1)}")
+                }
+            }
+        }
+        assertTrue(hasUniqueIndex, "新库应创建 idx_memories_dedup_live 唯一索引")
+        var rejected = false
+        try {
+            raw.execSQL(
+                "INSERT INTO memories(memory_id, scope, scope_id, session_id, category, title, content, importance, confidence, source_type, source_message_ids, status, version, created_at, updated_at, dedup_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                arrayOf("d3", "SESSION", s.stableId(), s.stableId(), "FACT", "城市", "上海", 0.8, 0.9, "EXPLICIT_USER", "[]", "ACTIVE", 1, 3L, 3L, inserted.dedupKey),
+            )
+        } catch (_: Exception) {
+            rejected = true
+        }
+        assertTrue(rejected, "数据库层必须拒绝重复的活跃 dedup_key")
+        raw.close()
+    }
+
+    @Test
+    fun migrationHandlesHistoricalDuplicatesWithoutInconsistentState() {
+        val dbName = "dup_legacy.db"
+        context.deleteDatabase(dbName)
+        val legacy = context.openOrCreateDatabase(dbName, Context.MODE_PRIVATE, null)
+        legacy.execSQL("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, platform TEXT NOT NULL, bot_account_id TEXT NOT NULL, chat_type TEXT NOT NULL, chat_id TEXT NOT NULL, created_at INTEGER NOT NULL, last_active_at INTEGER NOT NULL, extraction_watermark INTEGER NOT NULL DEFAULT 0)")
+        legacy.execSQL("CREATE TABLE memories (memory_id TEXT PRIMARY KEY, scope TEXT NOT NULL, scope_id TEXT NOT NULL, session_id TEXT NOT NULL, category TEXT NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL, importance REAL NOT NULL, confidence REAL NOT NULL, source_type TEXT NOT NULL, source_message_ids TEXT NOT NULL, status TEXT NOT NULL, version INTEGER NOT NULL, supersedes_id TEXT, conflict_group TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, dedup_key TEXT NOT NULL DEFAULT '')")
+        val sessionId = session("duplegacy").stableId()
+        legacy.execSQL("INSERT INTO sessions VALUES (?,?,?,?,?,?,?,0)", arrayOf(sessionId, "qq", "bot1", "PRIVATE", "duplegacy", 1L, 1L))
+        legacy.execSQL("INSERT INTO memories VALUES ('a1','SESSION',?,?,'FACT','城市','上海',0.8,0.9,'EXPLICIT_USER','[]','ACTIVE',1,NULL,NULL,1,10,'')", arrayOf(sessionId, sessionId))
+        legacy.execSQL("INSERT INTO memories VALUES ('a2','SESSION',?,?,'FACT','城市','上海',0.8,0.9,'EXPLICIT_USER','[]','ACTIVE',1,NULL,NULL,2,20,'')", arrayOf(sessionId, sessionId))
+        legacy.execSQL("INSERT INTO memories VALUES ('a3','SESSION',?,?,'FACT','城市','北京',0.8,0.9,'EXPLICIT_USER','[]','ACTIVE',1,NULL,NULL,3,30,'')", arrayOf(sessionId, sessionId))
+        legacy.version = 2
+        legacy.close()
+
+        var migrated: Pair<Int, Int>? = null
+        val migratedDao = AndroidMemoryDao(context, dbName) { from, to -> migrated = from to to }
+        assertEquals(2 to 3, migrated)
+        val raw = context.openOrCreateDatabase(dbName, Context.MODE_PRIVATE, null)
+        raw.rawQuery("SELECT memory_id, status, dedup_key FROM memories ORDER BY memory_id", null).use { c ->
+            val status = HashMap<String, String>()
+            while (c.moveToNext()) {
+                status[c.getString(0)] = c.getString(1)
+                assertTrue(c.getString(2).isNotBlank(), "迁移后历史行的 dedup_key 应已回填")
+            }
+            assertEquals("SUPERSEDED", status["a1"], "较旧重复记录应降级为 SUPERSEDED: $status")
+            assertEquals("ACTIVE", status["a2"])
+            assertEquals("ACTIVE", status["a3"])
+        }
+        raw.rawQuery("SELECT name, sql FROM sqlite_master WHERE type='index' AND name='idx_memories_dedup_live'", null).use { c ->
+            assertTrue(c.moveToFirst(), "v2->v3 迁移应最终建成唯一索引")
+            assertTrue(c.getString(1).contains("UNIQUE", ignoreCase = true))
+        }
+        raw.close()
+        val active = migratedDao.memoriesInScope(sessionId, false).filter { it.status == MemoryStatus.ACTIVE }
+        assertEquals(setOf("a2", "a3"), active.map { it.memoryId }.toSet())
+        migratedDao.close()
+        context.deleteDatabase(dbName)
+    }
+
+    private fun forceFtsMode(mode: Int) {
+        val raw = context.openOrCreateDatabase("test_memory.db", Context.MODE_PRIVATE, null)
+        raw.execSQL("INSERT OR REPLACE INTO memory_meta(key, value) VALUES('fts_mode', '$mode')")
+        raw.close()
+    }
+
+    @Test
+    fun ftsRuntimeFailureFallsBackAndRebuildsPlainIndex() {
+        val s = session("fallback")
+        dao.ensureSession(s, 1L)
+        dao.insertMemory(
+            MemoryRecord("m1", MemoryScope.SESSION, s.stableId(), MemoryCategory.PREFERENCE, "咖啡偏好", "我喜欢喝美式咖啡", 0.7, 0.9, SourceType.EXPLICIT_USER, listOf("x"), MemoryStatus.ACTIVE, 1, null, null, s.stableId(), "", 1L, 1L)
+        )
+        dao.insertMemory(
+            MemoryRecord("m2", MemoryScope.SESSION, s.stableId(), MemoryCategory.PROJECT, "项目名", "项目叫 BotForge 引擎", 0.7, 0.9, SourceType.EXPLICIT_USER, listOf("x"), MemoryStatus.ACTIVE, 1, null, null, s.stableId(), "", 1L, 1L)
+        )
+        forceFtsMode(AndroidMemoryDao.FTS_FTS5)
+        val afterFailure = dao.ftsSearch(listOf("m1", "m2"), "咖啡")
+        assertTrue(afterFailure.containsKey("m1"), "FTS 运行时故障降级后旧记忆必须可检索: $afterFailure")
+        assertTrue(dao.ftsSearch(listOf("m1", "m2"), "botforge").containsKey("m2"))
+
+        dao.insertMemory(
+            MemoryRecord("m3", MemoryScope.SESSION, s.stableId(), MemoryCategory.FACT, "新记忆", "新记忆里也有咖啡和奶茶", 0.7, 0.9, SourceType.EXPLICIT_USER, listOf("y"), MemoryStatus.ACTIVE, 1, null, null, s.stableId(), "", 3L, 3L)
+        )
+        val all = dao.ftsSearch(listOf("m1", "m2", "m3"), "咖啡")
+        assertTrue(all.containsKey("m1") && all.containsKey("m3"), "降级后旧记忆与新记忆都应可检索: $all")
+        val raw = context.openOrCreateDatabase("test_memory.db", Context.MODE_PRIVATE, null)
+        raw.rawQuery("SELECT COUNT(*) FROM memory_index", null).use { c ->
+            c.moveToFirst()
+            assertEquals(3, c.getInt(0), "memory_index 应完整重建并包含全部活跃记忆")
+        }
+        raw.close()
+    }
+
+    @Test
+    fun ftsWriteFailureFallsBackAndKeepsAllMemorySearchable() {
+        val s = session("writefail")
+        dao.ensureSession(s, 1L)
+        dao.insertMemory(
+            MemoryRecord("w1", MemoryScope.SESSION, s.stableId(), MemoryCategory.PREFERENCE, "饮品", "我喜欢绿茶拿铁", 0.7, 0.9, SourceType.EXPLICIT_USER, listOf("x"), MemoryStatus.ACTIVE, 1, null, null, s.stableId(), "", 1L, 1L)
+        )
+        forceFtsMode(AndroidMemoryDao.FTS_FTS5)
+        dao.ftsFailuresRemaining = 1
+        dao.insertMemory(
+            MemoryRecord("w2", MemoryScope.SESSION, s.stableId(), MemoryCategory.FACT, "新饮品", "也喜欢抹茶拿铁", 0.7, 0.9, SourceType.EXPLICIT_USER, listOf("y"), MemoryStatus.ACTIVE, 1, null, null, s.stableId(), "", 2L, 2L)
+        )
+        val hitsOld = dao.ftsSearch(listOf("w1", "w2"), "绿茶")
+        assertTrue(hitsOld.containsKey("w1"), "写失败降级后旧记忆必须可检索: $hitsOld")
+        val hitsNew = dao.ftsSearch(listOf("w1", "w2"), "抹茶")
+        assertTrue(hitsNew.containsKey("w2"), "写失败降级后新记忆必须可检索: $hitsNew")
     }
 }

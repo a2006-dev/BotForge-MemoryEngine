@@ -2,6 +2,9 @@ plugins {
     kotlin("jvm")
 }
 
+group = "com.botforge.memory"
+version = "0.2.1"
+
 dependencies {
     api(project(":memory-core"))
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")

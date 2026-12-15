@@ -17,6 +17,8 @@ class AndroidMemoryDao(
     private val lock = Any()
     private var txDepth = 0
 
+    internal var ftsFailuresRemaining: Int = 0
+
     init {
         db()
     }
@@ -41,31 +43,16 @@ class AndroidMemoryDao(
                 if (!columnExists(db, "memories", "dedup_key")) {
                     db.execSQL("ALTER TABLE memories ADD COLUMN dedup_key TEXT NOT NULL DEFAULT ''")
                 }
-                backfillDedupKeys(db)
-                try {
-                    db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_dedup_live ON memories(dedup_key) WHERE dedup_key != '' AND status != 'DELETED'")
-                } catch (_: Exception) {
-                    db.execSQL("CREATE INDEX IF NOT EXISTS idx_memories_dedup ON memories(dedup_key)")
-                }
+            }
+            if (oldVersion < 2 || oldVersion < 3) {
+                reconcileDedupIndex(db)
             }
             db.execSQL("CREATE TABLE IF NOT EXISTS memory_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             db.execSQL("CREATE TABLE IF NOT EXISTS memory_index (memory_id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL)")
             var mode = existingFtsMode(db)
             if (mode == 0) mode = setupFts(db)
             db.execSQL("INSERT OR REPLACE INTO memory_meta(key, value) VALUES('fts_mode', '$mode')")
-            if (mode == FTS_PLAIN) {
-                db.execSQL("DELETE FROM memory_index")
-                db.rawQuery("SELECT memory_id, title, content FROM memories WHERE status != 'DELETED'", null).use { c ->
-                    while (c.moveToNext()) {
-                        val cv = ContentValues().apply {
-                            put("memory_id", c.getString(0))
-                            put("title", FtsTokenizer.segment(c.getString(1)))
-                            put("content", FtsTokenizer.segment(c.getString(2)))
-                        }
-                        db.insert("memory_index", null, cv)
-                    }
-                }
-            }
+            if (mode == FTS_PLAIN) rebuildPlainIndex(db)
             migrationListener?.invoke(oldVersion, newVersion)
         }
     }
@@ -286,6 +273,10 @@ class AndroidMemoryDao(
             db().insert("memory_index", null, cv)
             return
         }
+        if (!useFtsStore()) {
+            indexMemory(memory)
+            return
+        }
         try {
             db().delete("memory_fts", "memory_id=?", arrayOf(memory.memoryId))
             if (memory.status == MemoryStatus.DELETED) return
@@ -297,18 +288,25 @@ class AndroidMemoryDao(
             db().insert("memory_fts", null, cv)
         } catch (_: Exception) {
             setPlainFallback()
-            val cv = ContentValues().apply {
-                put("memory_id", memory.memoryId)
-                put("title", FtsTokenizer.segment(memory.title))
-                put("content", FtsTokenizer.segment(memory.content))
-            }
-            db().insertWithOnConflict("memory_index", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            indexMemory(memory)
         }
     }
 
     private fun setPlainFallback() {
-        db().execSQL("CREATE TABLE IF NOT EXISTS memory_index (memory_id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL)")
-        db().execSQL("INSERT OR REPLACE INTO memory_meta(key, value) VALUES('fts_mode', '$FTS_PLAIN')")
+        val d = db()
+        d.execSQL("CREATE TABLE IF NOT EXISTS memory_index (memory_id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL)")
+        d.execSQL("INSERT OR REPLACE INTO memory_meta(key, value) VALUES('fts_mode', '$FTS_PLAIN')")
+        rebuildPlainIndex(d)
+        try { d.execSQL("DROP TABLE IF EXISTS memory_fts") } catch (_: Exception) {}
+    }
+
+    private fun useFtsStore(): Boolean {
+        if (ftsFailuresRemaining > 0) {
+            ftsFailuresRemaining--
+            setPlainFallback()
+            return false
+        }
+        return true
     }
 
     private fun ftsMode(): Int {
@@ -358,7 +356,7 @@ class AndroidMemoryDao(
         if (dedupKey.isBlank()) return null
         return locked {
             db().rawQuery(
-                "SELECT * FROM memories WHERE dedup_key=? AND status != 'DELETED' ORDER BY updated_at DESC LIMIT 1",
+                "SELECT * FROM memories WHERE dedup_key=? AND status IN ('ACTIVE','PENDING_CONFIRM','CONFLICT') ORDER BY updated_at DESC LIMIT 1",
                 arrayOf(dedupKey),
             ).use { c -> if (c.moveToFirst()) mapMemoryRecord(c) else null }
         }
@@ -405,32 +403,47 @@ class AndroidMemoryDao(
         return locked {
             if (scopedIds.isEmpty()) return@locked emptyMap()
             val match = FtsTokenizer.buildMatchQuery(queryText) ?: return@locked emptyMap()
-            val mode = ftsMode()
+            var mode = ftsMode()
+            if (mode != FTS_PLAIN && ftsFailuresRemaining > 0) {
+                ftsFailuresRemaining--
+                setPlainFallback()
+                mode = FTS_PLAIN
+            }
             if (mode == FTS_FTS5) {
-                val out = HashMap<String, Double>()
-                db().rawQuery(
-                    "SELECT memory_id, bm25(memory_fts, 0.0, 2.0, 1.0) AS rank FROM memory_fts WHERE memory_fts MATCH ?",
-                    arrayOf(match),
-                ).use { c ->
-                    while (c.moveToNext()) {
-                        val id = c.getString(0)
-                        if (id !in scopedIds) continue
-                        val raw = -c.getDouble(1)
-                        out[id] = if (raw <= 0) 0.0 else raw / (raw + 1.0)
+                try {
+                    val out = HashMap<String, Double>()
+                    db().rawQuery(
+                        "SELECT memory_id, bm25(memory_fts, 0.0, 2.0, 1.0) AS rank FROM memory_fts WHERE memory_fts MATCH ?",
+                        arrayOf(match),
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            val id = c.getString(0)
+                            if (id !in scopedIds) continue
+                            val raw = -c.getDouble(1)
+                            out[id] = if (raw <= 0) 0.0 else raw / (raw + 1.0)
+                        }
                     }
+                    return@locked out
+                } catch (_: Exception) {
+                    setPlainFallback()
+                    return@locked plainSearch(scopedIds, queryText)
                 }
-                return@locked out
             }
             if (mode == FTS_FTS4) {
-                val out = HashMap<String, Double>()
-                db().rawQuery(
-                    "SELECT memory_id FROM memory_fts WHERE memory_fts MATCH ?", arrayOf(match)
-                ).use { c ->
-                    val ids = ArrayList<String>()
-                    while (c.moveToNext()) ids.add(c.getString(0))
-                    for (id in ids) if (id in scopedIds) out[id] = 0.5
+                try {
+                    val out = HashMap<String, Double>()
+                    db().rawQuery(
+                        "SELECT memory_id FROM memory_fts WHERE memory_fts MATCH ?", arrayOf(match)
+                    ).use { c ->
+                        val ids = ArrayList<String>()
+                        while (c.moveToNext()) ids.add(c.getString(0))
+                        for (id in ids) if (id in scopedIds) out[id] = 0.5
+                    }
+                    return@locked out
+                } catch (_: Exception) {
+                    setPlainFallback()
+                    return@locked plainSearch(scopedIds, queryText)
                 }
-                return@locked out
             }
             return@locked plainSearch(scopedIds, queryText)
         }
@@ -558,7 +571,7 @@ class AndroidMemoryDao(
     }
 
     companion object {
-        const val SCHEMA_VERSION = 2
+        const val SCHEMA_VERSION = 3
         const val FTS_FTS5 = 1
         const val FTS_FTS4 = 2
         const val FTS_PLAIN = 3
@@ -658,6 +671,7 @@ class AndroidMemoryDao(
                 )"""
             )
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope, scope_id, status)")
+            reconcileDedupIndex(db)
             db.execSQL("CREATE TABLE IF NOT EXISTS memory_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             db.execSQL("CREATE TABLE IF NOT EXISTS memory_index (memory_id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL)")
             var mode = existingFtsMode(db)
@@ -702,6 +716,50 @@ class AndroidMemoryDao(
                 }
             }
             return false
+        }
+
+        internal fun rebuildPlainIndex(db: SQLiteDatabase) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS memory_index (memory_id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL)")
+            db.execSQL("DELETE FROM memory_index")
+            db.rawQuery("SELECT memory_id, title, content FROM memories WHERE status != 'DELETED'", null).use { c ->
+                while (c.moveToNext()) {
+                    val cv = ContentValues().apply {
+                        put("memory_id", c.getString(0))
+                        put("title", FtsTokenizer.segment(c.getString(1)))
+                        put("content", FtsTokenizer.segment(c.getString(2)))
+                    }
+                    db.insertWithOnConflict("memory_index", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                }
+            }
+        }
+
+        internal fun reconcileDedupIndex(db: SQLiteDatabase) {
+            backfillDedupKeys(db)
+            db.execSQL("DROP INDEX IF EXISTS idx_memories_dedup_live")
+            db.execSQL("DROP INDEX IF EXISTS idx_memories_dedup")
+            db.rawQuery(
+                """SELECT memory_id, dedup_key FROM memories
+                   WHERE dedup_key != '' AND status IN ('ACTIVE','PENDING_CONFIRM','CONFLICT')
+                   ORDER BY updated_at DESC, memory_id ASC""", null
+            ).use { c ->
+                val keepers = HashMap<String, String>()
+                while (c.moveToNext()) {
+                    val id = c.getString(0)
+                    val key = c.getString(1)
+                    val keeper = keepers[key]
+                    if (keeper == null) {
+                        keepers[key] = id
+                    } else {
+                        val cv = ContentValues().apply { put("status", MemoryStatus.SUPERSEDED.name) }
+                        db.update("memories", cv, "memory_id=?", arrayOf(id))
+                    }
+                }
+            }
+            try {
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_dedup_live ON memories(dedup_key) WHERE dedup_key != '' AND status IN ('ACTIVE','PENDING_CONFIRM','CONFLICT')")
+            } catch (_: Exception) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS idx_memories_dedup ON memories(dedup_key)")
+            }
         }
 
         internal fun backfillDedupKeys(db: SQLiteDatabase) {

@@ -6,7 +6,7 @@ import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.ResultSet
 
-private const val SCHEMA_VERSION = 2
+private const val SCHEMA_VERSION = 3
 
 class SqliteMemoryDao(dbPath: String = ":memory:", val migrationListener: ((from: Int, to: Int) -> Unit)? = null) : MemoryDao {
     private val lock = Any()
@@ -145,7 +145,7 @@ class SqliteMemoryDao(dbPath: String = ":memory:", val migrationListener: ((from
     private fun migrate() {
         val from = userVersion()
         if (from >= SCHEMA_VERSION) return
-        if (from == 0) {
+        if (from < 2) {
             if (!columnExists("sessions", "extraction_watermark")) {
                 connection.createStatement().use { it.executeUpdate("ALTER TABLE sessions ADD COLUMN extraction_watermark INTEGER NOT NULL DEFAULT 0") }
             }
@@ -153,14 +153,40 @@ class SqliteMemoryDao(dbPath: String = ":memory:", val migrationListener: ((from
                 connection.createStatement().use { it.executeUpdate("ALTER TABLE memories ADD COLUMN dedup_key TEXT NOT NULL DEFAULT ''") }
             }
         }
+        reconcileDedupIndex()
+        setUserVersion(SCHEMA_VERSION)
+        migrationListener?.invoke(from, SCHEMA_VERSION)
+    }
+
+    private fun reconcileDedupIndex() {
         backfillDedupKeys()
+        connection.createStatement().use { st ->
+            st.executeUpdate("DROP INDEX IF EXISTS idx_memories_dedup_live")
+            st.executeUpdate("DROP INDEX IF EXISTS idx_memories_dedup")
+        }
+        val keepers = HashMap<String, String>()
+        val demote = ArrayList<String>()
+        connection.createStatement().use { st ->
+            st.executeQuery(
+                "SELECT memory_id, dedup_key FROM memories WHERE dedup_key != '' AND status IN ('ACTIVE','PENDING_CONFIRM','CONFLICT') ORDER BY updated_at DESC, memory_id ASC"
+            ).use { rs ->
+                while (rs.next()) {
+                    val id = rs.getString(1)
+                    val key = rs.getString(2)
+                    if (keepers.putIfAbsent(key, id) != null) demote.add(id)
+                }
+            }
+        }
+        for (id in demote) {
+            connection.prepareStatement("UPDATE memories SET status=? WHERE memory_id=?").use { ps ->
+                ps.setString(1, MemoryStatus.SUPERSEDED.name); ps.setString(2, id); ps.executeUpdate()
+            }
+        }
         try {
-            connection.createStatement().use { it.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_dedup_live ON memories(dedup_key) WHERE dedup_key != '' AND status != 'DELETED'") }
+            connection.createStatement().use { it.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_dedup_live ON memories(dedup_key) WHERE dedup_key != '' AND status IN ('ACTIVE','PENDING_CONFIRM','CONFLICT')") }
         } catch (_: Exception) {
             connection.createStatement().use { it.executeUpdate("CREATE INDEX IF NOT EXISTS idx_memories_dedup ON memories(dedup_key)") }
         }
-        setUserVersion(SCHEMA_VERSION)
-        migrationListener?.invoke(from, SCHEMA_VERSION)
     }
 
     private fun backfillDedupKeys() {
@@ -430,7 +456,7 @@ class SqliteMemoryDao(dbPath: String = ":memory:", val migrationListener: ((from
         if (dedupKey.isBlank()) return null
         return locked {
             connection.prepareStatement(
-                "SELECT * FROM memories WHERE dedup_key=? AND status != 'DELETED' ORDER BY updated_at DESC LIMIT 1"
+                "SELECT * FROM memories WHERE dedup_key=? AND status IN ('ACTIVE','PENDING_CONFIRM','CONFLICT') ORDER BY updated_at DESC LIMIT 1"
             ).use { ps ->
                 ps.setString(1, dedupKey); ps.executeQuery().use { rs -> if (rs.next()) mapMemory(rs) else null }
             }

@@ -169,7 +169,7 @@ data class ContextRequest(
     val longTermMemoryLimit: Int = 6,
     val agentId: String? = null,
     val modelId: String = "default",
-    val tokenBudget: Int = modelContextWindow,
+    val tokenBudget: Int = 0,
     val persistCurrentUserMessage: Boolean = false,
     val currentUserMessageId: String? = null,
     val excludeMessageIds: Set<String> = emptySet(),
@@ -178,7 +178,11 @@ data class ContextRequest(
         require(modelContextWindow > 0) { "modelContextWindow must be positive" }
         require(maxOutputTokens >= 0) { "maxOutputTokens must not be negative" }
         require(compactThreshold in 0.1..0.95) { "compactThreshold out of range" }
+        require(tokenBudget >= 0) { "tokenBudget must not be negative" }
     }
+
+    val effectiveContextWindow: Int
+        get() = if (tokenBudget > 0) minOf(modelContextWindow, tokenBudget) else modelContextWindow
 }
 
 data class TokenBudget(
@@ -207,6 +211,9 @@ data class TokenBudget(
 
     fun historyBudgetFor(fractionOfWindow: Double): Int =
         (contextWindow * fractionOfWindow).toInt() - fixedOverheadTokens
+
+    val fixedCoreTokens: Int
+        get() = systemPromptTokens + toolDefinitionTokens + currentUserTokens + reservedOutputTokens
 }
 
 enum class ContextBlockType { SYSTEM_PROMPT, SUMMARY, TASK_CONTEXT, LONG_TERM_MEMORY, RECENT_MESSAGES, CURRENT_USER_MESSAGE }
@@ -217,6 +224,8 @@ data class ContextBlock(
     val tokenCount: Int,
     val sourceIds: List<String> = emptyList(),
 )
+
+enum class ContextStatus { OK, TRIMMED, BUDGET_INSUFFICIENT }
 
 data class ContextResult(
     val session: SessionKey,
@@ -231,6 +240,9 @@ data class ContextResult(
     val injectedMemoryIds: List<String>,
     val tokenizer: String,
     val currentUserMessageInjectedOnce: Boolean = true,
+    val status: ContextStatus = ContextStatus.OK,
+    val compactionApplied: Boolean = false,
+    val budgetExceededByTokens: Int = 0,
 )
 
 enum class CompactionStatus { COMPACTED, SKIPPED, FAILED }
@@ -244,8 +256,10 @@ data class CompactionResult(
     val tokensBefore: Int,
     val tokensAfter: Int,
     val error: String? = null,
+    val targetTokens: Int = 0,
 ) {
-    val succeeded: Boolean get() = status == CompactionStatus.COMPACTED
+    val withinBudget: Boolean get() = targetTokens <= 0 || tokensAfter <= targetTokens
+    val succeeded: Boolean get() = status == CompactionStatus.COMPACTED && withinBudget
 }
 
 data class MemoryQuery(

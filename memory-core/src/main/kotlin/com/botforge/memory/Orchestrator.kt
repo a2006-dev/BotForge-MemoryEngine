@@ -134,6 +134,18 @@ class MemoryOrchestrator(
         extractMemoriesDetailed(session, modelId).records
 
     suspend fun extractMemoriesDetailed(session: SessionKey, modelId: String): ExtractionReport {
+        var report = extractOnce(session, modelId)
+        var attempts = 1
+        while (report.status == ExtractionStatus.PARTIAL_FAILURE &&
+            report.error?.contains("watermark conflict") == true && attempts < 3
+        ) {
+            attempts++
+            report = extractOnce(session, modelId)
+        }
+        return report
+    }
+
+    private suspend fun extractOnce(session: SessionKey, modelId: String): ExtractionReport {
         val sessionId = session.stableId()
         val extractor = memoryExtractor
         val watermark = sdao.run { it.extractionWatermark(sessionId) }

@@ -1,4 +1,4 @@
-# BotForge Memory Engine v0.2
+# BotForge Memory Engine v0.2.1
 
 独立记忆引擎（Kotlin/JVM + 协程），提供会话隔离的原始消息、结构化摘要、长期记忆、任务上下文、基于 Token 预算的自动上下文压缩和 SQLite FTS5 检索。
 
@@ -30,7 +30,11 @@ gradle :memory-storage-android:testDebugUnitTest   # 需要 Android SDK 34
 - **安全提交**：每会话 `Mutex` 串行；同会话并发压缩去重（后到者 SKIPPED）；原始消息永不删除；工具调用参数/状态/结果引用与任务上下文独立保存。
 - **当前消息去重**：`buildContext()` 从历史中排除当前消息 ID（`currentUserMessageId` / `persistCurrentUserMessage`），并去除末尾同内容重复消息，保证当前用户消息只注入一次。
 - **Tokenizer 注册**：`TokenizerRegistry.register(counter)` / `registerForModel(modelId, counter)` / `counterFor(modelId, name)`；默认保守估算（CJK 1 字≈1 token，其他 4 字符≈1 token），可接入模型官方 tokenizer。
-- **存储升级**：schema 版本通过 `PRAGMA user_version` / `SQLiteOpenHelper.onUpgrade` 迁移，v1→v2 新增 `extraction_watermark` 与 `dedup_key` 并自动回填。
+- **存储升级**：schema 版本通过 `PRAGMA user_version` / `SQLiteOpenHelper.onUpgrade` 迁移。v1→v2 新增 `extraction_watermark` 与 `dedup_key`；v2→v3 在回填 `dedup_key` 后把同一去重键下较旧的历史记录标为 `SUPERSEDED`，再为活跃状态（`ACTIVE`/`PENDING_CONFIRM`/`CONFLICT`）创建部分唯一索引 `idx_memories_dedup_live`，新库建库时执行同一套逻辑，JVM/Android 行为一致。
+- **Android FTS 降级**：检索优先级 FTS5 → FTS4 → 普通 `memory_index`。运行时 FTS 查询/写入抛异常或检索结果为空时自动切到普通索引，并完整重建 `memory_index`（覆盖全部未删除历史记忆与后续新记忆），不会出现已有记录搜不到的状态。
+- **上下文预算安全**：`buildContext()` 对 system prompt、tool definitions、long-term memory、task context、current user message、reserved output 全部计入 Token 预算；长期记忆和任务上下文按预算比例裁剪；固定内容超出窗口时返回 `ContextStatus.BUDGET_INSUFFICIENT`（带 `budgetExceededByTokens`），不会假装构建成功；正常返回时 `estimatedRequestTokens` 一定不超过 `contextWindow`。`ContextRequest.tokenBudget > 0` 时取 `min(modelContextWindow, tokenBudget)` 作为有效窗口。
+- **压缩目标校验**：`SummaryTrimmer` 在目标预算为 0 或很小时同样会裁剪摘要；无法满足目标时 `CompactionResult.succeeded` 为 false（`withinBudget` 校验），不把超预算结果标为压缩成功，也不覆盖旧摘要。
+- **提取并发重试**：水位 CAS 冲突（并发提取）时自动重读水位并重试（最多 3 次），避免并发下丢失提取结果。
 
 ## 公开 API
 
@@ -55,5 +59,5 @@ engine.compactContext(session)
 
 ## 测试
 
-- JVM：`MemoryEngineTest`（原有 21 项）+ `V02ConsistencyTest`（13 项：水位回滚与重试、提取器失败、幂等写入、按 Token 预算压缩、摘要裁剪与失败回滚、当前消息去重、多 Tokenizer、工具调用历史保留、多会话并发隔离、事务回滚与 CAS、去重唯一键、跨机器人/平台隔离）。
-- Android：`AndroidMemoryDaoTest`（Robolectric，sdk 26：消息幂等、记忆 CRUD 与隔离、FTS5 中文/英文检索、事务回滚、摘要版本与任务上下文、schema 迁移、引擎在该存储上的端到端流程）。
+- JVM：`MemoryEngineTest`（21 项）+ `V02ConsistencyTest`（13 项）+ `V021BudgetSafetyTest`（6 项：长系统提示词/大量工具定义预算不足、长期记忆裁剪、任务上下文裁剪、target=0 摘要裁剪与不虚报成功、极端长消息与摘要裁剪、tokenBudget 优先级）+ `V021DedupMigrationTest`（2 项：新库唯一去重约束、v2 历史重复迁移）。
+- Android：`AndroidMemoryDaoTest`（Robolectric，sdk 26：消息幂等、记忆 CRUD 与隔离、FTS 中文/英文检索、事务回滚、摘要版本与任务上下文、schema 迁移、引擎端到端流程、新装库 dedup 唯一约束、v2 历史重复迁移、FTS 运行时/写入故障降级后历史与新记忆可检索）。
